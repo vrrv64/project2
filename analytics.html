@@ -1,0 +1,159 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Portfolio Analytics</title>
+    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="analytics.css">
+    <link rel="stylesheet" href="dygraph.min.css">
+</head>
+
+<body>
+
+<header>
+    <div class="header-content">
+        <h1>Portfolio Analytics</h1>
+
+        <div class="analytics-header-actions">
+            <a href="index.html" class="analytics-nav-link">
+                ← Portfolio Dashboard
+            </a>
+        </div>
+    </div>
+</header>
+
+<main>
+
+    <section class="toolbar analytics-toolbar">
+
+        <div>
+            <label for="analyticsPortfolio">
+                Portfolio
+            </label>
+
+            <select id="analyticsPortfolio"></select>
+        </div>
+
+        <button
+            type="button"
+            id="refreshAnalytics"
+            class="secondary-button"
+        >
+            ↻ Refresh
+        </button>
+
+    </section>
+
+    <section class="card analytics-card">
+
+        <div class="analytics-title-row">
+            <div>
+                <h2>Trading Performance</h2>
+                <p id="analyticsSubtitle" class="help">
+                    Completed trade performance
+                </p>
+            </div>
+
+            <span
+                id="analyticsMode"
+                class="analytics-mode hidden"
+            ></span>
+        </div>
+
+        <div
+            id="analyticsMetrics"
+            class="analytics-metrics"
+        ></div>
+
+        <div
+            id="analyticsMessage"
+            class="analytics-message hidden"
+        ></div>
+
+    </section>
+
+    
+    <!-- =====================================================
+         Equity / NAV Curve
+         ===================================================== -->
+
+    <section class="card analytics-card equity-curve-card">
+
+        <div class="equity-curve-header">
+
+            <div>
+                <h2>Portfolio Equity Curve</h2>
+                <p class="help">
+                    Historical realized performance with
+                    hypothetical mark-to-market extension
+                </p>
+            </div>
+
+            <div class="equity-curve-controls">
+
+                <label for="equityCurveMetric">
+                    Plot
+                </label>
+
+                <select id="equityCurveMetric">
+                    <option value="equity">
+                        Realized Performance Equity
+                    </option>
+                    <option value="nav">
+                        Realized Performance NAV
+                    </option>
+                </select>
+
+            </div>
+
+        </div>
+
+        <div
+            id="equityCurveMessage"
+            class="equity-curve-message"
+        >
+            Select a portfolio to view its equity curve.
+        </div>
+
+        <div
+            id="equityCurveContainer"
+            class="equity-curve-container hidden"
+        >
+
+        </div>
+
+        <div
+            id="equityCurveLegend"
+            class="equity-curve-legend hidden"
+        >
+
+            <span>
+                <i class="legend-line legend-realized"></i>
+                Historical realized performance
+            </span>
+
+            <span>
+                <i class="legend-line legend-positive"></i>
+                Hypothetical extension
+            </span>
+
+        </div>
+
+        <p class="equity-curve-footnote">
+            The hypothetical endpoint assumes open positions
+            are valued at current market prices. It is not
+            recorded as realized performance.
+        </p>
+
+    </section>
+
+</main>
+
+<script src="dygraph.min.js"></script>
+<script src="crosshair.js"></script>
+<script src="analytics.js"></script>
+
+</body>
+</html>

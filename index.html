@@ -1,0 +1,1333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Stock Portfolio Tracker</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+
+<body>
+
+<header>
+    <div class="header-content">
+        <h1>Stock Portfolio Tracker</h1>
+
+        <a href="analytics.html" class="analytics-nav-link">
+            📊 Analytics
+        </a>
+        <div class="settings-container">
+            <button
+                type="button"
+                id="settingsMenuBtn"
+                class="settings-menu-btn"
+                aria-expanded="false"
+                aria-controls="settingsDropdown"
+            >
+                ⚙ Settings
+                <span class="settings-chevron">▾</span>
+            </button>
+
+            <div
+                id="settingsDropdown"
+                class="settings-dropdown hidden"
+            >
+                <div class="settings-menu-items"></div>
+
+                <div class="settings-divider"></div>
+
+                <div class="settings-theme">
+                    <span>Appearance</span>
+
+                    <button
+                        type="button"
+                        id="themeToggle"
+                        class="theme-toggle"
+                        aria-label="Switch to dark mode"
+                        title="Switch to dark mode"
+                    >
+                        <span class="theme-icon">🌙</span>
+                        <span class="theme-label">Dark Mode</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+</header>
+
+<main>
+    <section class="toolbar">
+        <div>
+            <label for="portfolioSelect">Portfolio</label>
+            <select id="portfolioSelect"></select>
+        </div>
+
+        <button id="newPortfolioBtn">+ New Portfolio</button>
+    </section>
+
+    <section id="portfolioSummary" class="card">
+        <!--<h4>Portfolio</h4>-->
+        <div class="portfolio-summary-header">
+        <div id="portfolioInfo"></div>
+
+        <button
+            type="button"
+            id="manageCapitalBtn"
+            class="secondary-button"
+        >
+            Configure Capital
+        </button>
+        </div>
+
+    </section>
+
+    <section
+        id="capitalDashboard"
+        class="card hidden"
+    >
+        <div class="section-header">
+            <!--<h2>Portfolio Performance</h2>-->
+
+            <!--<button
+                type="button"
+                id="manageCapitalBtn"
+                class="secondary-button"
+            >
+                Configure Capital
+            </button>-->
+        </div>
+
+        <div
+            id="capitalMetrics"
+            class="capital-metrics"
+        ></div>
+
+        <div class="capital-actions">
+            <button
+                type="button"
+                id="depositBtn"
+                class="primary-button"
+            >
+                + Deposit
+            </button>
+
+            <button
+                type="button"
+                id="withdrawBtn"
+                class="secondary-button"
+            >
+                − Withdraw
+            </button>
+
+            <button
+                type="button"
+                id="incomeBtn"
+                class="secondary-button"
+            >
+                + Income
+            </button>
+
+            <button
+                type="button"
+                id="capitalHistoryBtn"
+                class="secondary-button"
+            >
+                View Capital History
+            </button>
+        </div>
+
+        <div id="capitalHistoryModal" class="modal hidden">
+            <div class="modal-content capital-history-modal">
+
+                <button
+                    type="button"
+                    class="close"
+                    id="closeCapitalHistory"
+                >
+                    &times;
+                </button>
+
+                <h2>Capital Transaction History</h2>
+
+                <div class="capital-history-summary">
+                    <div class="capital-summary-card">
+                        <span>Net Contributions</span>
+                        <strong id="capitalNetContributions">—</strong>
+                    </div>
+                </div>
+
+                <div class="capital-history-wrapper">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Date</th>
+                                <th>Type</th>
+                                <th>Amount</th>
+                                <th>NAV</th>
+                                <th>Units</th>
+                                <th>Notes</th>
+                            </tr>
+                        </thead>
+
+                        <tbody id="capitalTransactionsBody"></tbody>
+                    </table>
+                </div>
+
+            </div>
+        </div>
+
+
+    <!-- Portfolio Income History Modal -->
+    <div id="incomeHistoryModal" class="modal hidden">
+        <div class="modal-content capital-history-modal">
+
+            <button
+                type="button"
+                class="close"
+                id="closeIncomeHistory"
+            >
+                &times;
+            </button>
+
+            <h2>Portfolio Income</h2>
+
+            <div class="income-summary">
+                <div class="income-summary-card">
+                    <span>Total Dividends</span>
+                    <strong id="incomeTotalDividends">—</strong>
+                </div>
+
+                <div class="income-summary-card">
+                    <span>Total Interest</span>
+                    <strong id="incomeTotalInterest">—</strong>
+                </div>
+
+                <div class="income-summary-card">
+                    <span>Total Income</span>
+                    <strong id="incomeTotal">—</strong>
+                </div>
+            </div>
+
+            <div class="income-section">
+                <h3>Dividends by Stock</h3>
+
+                <div class="income-table-wrapper">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Symbol</th>
+                                <th>Total Dividends</th>
+                                <th>Transactions</th>
+                            </tr>
+                        </thead>
+
+                        <tbody id="incomeByStockBody"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="income-section">
+                <div class="income-history-header">
+                    <h3>Income Transactions</h3>
+
+                    <button
+                        type="button"
+                        id="recordIncomeBtn"
+                        class="primary-button"
+                    >
+                        + Record Income
+                    </button>
+                </div>
+
+                <div class="income-table-wrapper">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Date</th>
+                                <th>Type</th>
+                                <th>Symbol</th>
+                                <th>Amount</th>
+                                <th>Notes</th>
+                                <th>Action</th>
+                            </tr>
+                        </thead>
+
+                        <tbody id="incomeTransactionsBody"></tbody>
+                    </table>
+                </div>
+            </div>
+
+        </div>
+    </div>
+
+    <!-- Record Income Modal -->
+    <div id="incomeEntryModal" class="modal hidden">
+        <div class="modal-content">
+
+            <button
+                type="button"
+                class="close"
+                id="closeIncomeEntry"
+            >
+                &times;
+            </button>
+
+            <h2>Record Portfolio Income</h2>
+
+            <form id="incomeForm">
+
+                <label for="incomeType">Income Type</label>
+
+                <select id="incomeType" required>
+                    <option value="DIVIDEND">Dividend</option>
+                    <option value="INTEREST">Interest</option>
+                </select>
+
+                <label for="incomeDate">Payment Date</label>
+
+                <input
+                    type="date"
+                    id="incomeDate"
+                    required
+                >
+
+                <div id="incomeSymbolGroup">
+                    <label for="incomeSymbol">
+                        Stock Symbol (Optional)
+                    </label>
+
+                    <input
+                        type="text"
+                        id="incomeSymbol"
+                        maxlength="20"
+                        placeholder="e.g. INFY"
+                    >
+                </div>
+
+                <label for="incomeAmount">Amount</label>
+
+                <input
+                    type="number"
+                    id="incomeAmount"
+                    min="0.01"
+                    step="any"
+                    required
+                >
+
+                <label for="incomeNotes">
+                    Notes (Optional)
+                </label>
+
+                <input
+                    type="text"
+                    id="incomeNotes"
+                    maxlength="500"
+                >
+
+                <p class="help">
+                    Income increases portfolio cash and performance
+                    without changing investor contributions or NAV units.
+                </p>
+
+                <div class="form-actions">
+
+                    <button
+                        type="button"
+                        id="cancelIncomeEntry"
+                        class="secondary-button"
+                    >
+                        Cancel
+                    </button>
+
+                    <button
+                        type="submit"
+                        class="primary-button"
+                    >
+                        Save Income
+                    </button>
+
+                </div>
+
+            </form>
+
+        </div>
+    </div>
+    </section>
+
+    <section class="card">
+    <div class="holdings-section-header">
+        <h2>Current Holdings</h2>
+
+        <div class="holdings-controls">
+            <div class="view-toggle">
+                <button
+                    type="button"
+                    id="flatViewBtn"
+                    class="active"
+                >
+                    Flat View
+                </button>
+
+                <button
+                    type="button"
+                    id="groupViewBtn"
+                >
+                    Group View
+                </button>
+            </div>
+
+            <button
+                type="button"
+                id="manageGroupsBtn"
+                class="secondary-button manage-groups-button"
+            >
+                Manage Groups
+            </button>
+
+            <button
+                type="button"
+                id="openRTrackerBtn"
+                class="primary-button"
+            >
+                R Level Tracker
+            </button>
+
+            <label class="r-multiple-toggle">
+			    <input
+			        type="checkbox"
+			        id="toggleRMultiple"
+			    >
+			    <span>R Multiple</span>
+			</label>
+
+        </div>
+    </div>
+
+    <table id="holdingsTable">
+        <thead>
+        <tr>
+            <th>Symbol</th>
+            <th>Shares</th>
+            <th>Avg Cost</th>
+            <th>Total Cost</th>
+            <th>Last Close</th>
+            <th>Market Value</th>
+            <th>Unrealized P/L</th>
+            <th>P/L %</th>
+            <th class="r-multiple-column">R Multiple</th>
+        </tr>
+        </thead>
+
+        <tbody id="holdingsBody"></tbody>
+    </table>
+
+    <div id="valuationSummary" class="valuation-summary"></div>
+    <div id="priceTimestamp" class="price-timestamp"></div>
+</section>
+
+<div id="groupManagerModal" class="modal hidden group-manager-modal">
+    <div class="modal-content">
+
+        <button
+            type="button"
+            class="close"
+            id="closeGroupManager"
+        >
+            &times;
+        </button>
+
+        <h2>Manage Groups</h2>
+
+        <p class="group-manager-intro">
+            Organize your tickers into groups and control their order.
+            Tickers that are fully sold remain in their group so they
+            will be restored automatically if bought again.
+        </p>
+
+        <div id="groupManagerList" class="group-list"></div>
+
+        <div class="add-group-row">
+            <input
+                type="text"
+                id="newGroupName"
+                maxlength="100"
+                placeholder="New group name"
+            >
+
+            <button
+                type="button"
+                id="addGroupBtn"
+                class="primary-button"
+            >
+                + Add Group
+            </button>
+        </div>
+
+        <div class="group-manager-footer">
+            <button
+                type="button"
+                id="cancelGroupManager"
+                class="secondary-button"
+            >
+                Cancel
+            </button>
+
+            <div class="group-manager-footer-actions">
+                <button
+                    type="button"
+                    id="saveGroupsBtn"
+                    class="primary-button"
+                >
+                    Save Groups
+                </button>
+            </div>
+        </div>
+
+    </div>
+</div>
+
+    <div id="addTransactionModal" class="modal hidden">
+        <div class="modal-content">
+
+            <button
+                type="button"
+                class="close"
+                id="closeAddTransaction"
+            >
+                &times;
+            </button>
+
+            <h2>Add Transaction</h2>
+
+            <form id="tradeForm">
+
+                <label for="tradeDate">
+                    Date
+                </label>
+
+                <input
+                    type="date"
+                    id="tradeDate"
+                    required
+                >
+
+                <label for="tradeType">
+                    Type
+                </label>
+
+                <select id="tradeType">
+                    <option value="BUY">Buy</option>
+                    <option value="SELL">Sell</option>
+                    <option value="SPLIT">Stock Split</option>
+                </select>
+
+                <label for="symbol">
+                    Symbol
+                </label>
+
+                <input
+                    type="text"
+                    id="symbol"
+                    maxlength="20"
+                    required
+                >
+
+                <div id="normalTradeFields">
+
+                    <label for="quantity">
+                        Quantity
+                    </label>
+
+                    <input
+                        type="number"
+                        id="quantity"
+                        min="0"
+                        step="0.000001"
+                    >
+
+                    <label for="price">
+                        Price / Share
+                    </label>
+
+                    <input
+                        type="number"
+                        id="price"
+                        min="0"
+                        step="0.000001"
+                    >
+
+                    <label for="fees">
+                        Transaction Fees
+                    </label>
+
+                    <input
+                        type="number"
+                        id="fees"
+                        min="0"
+                        step="0.01"
+                        value="0"
+                    >
+
+                    <small class="form-help">
+                        Automatically calculated using portfolio fee settings.
+                        You can override this amount.
+                    </small>
+
+                    <div id="buyInitialStopFields" class="hidden">
+
+                        <label for="buyInitialStop">
+                            Initial Stop (Optional)
+                        </label>
+
+                        <input
+                            type="number"
+                            id="buyInitialStop"
+                            min="0.000001"
+                            step="any"
+                            placeholder="Enter initial stop price"
+                        >
+
+                        <small class="form-help">
+                            This stop applies only to this BUY transaction.
+                            You can configure it later if left blank.
+                        </small>
+
+                    </div>
+
+                </div>
+
+                <div
+                    id="splitFields"
+                    class="hidden"
+                >
+
+                    <label for="splitNumerator">
+                        New Shares
+                    </label>
+
+                    <input
+                        type="number"
+                        id="splitNumerator"
+                        min="1"
+                        step="1"
+                    >
+
+                    <label for="splitDenominator">
+                        Old Shares
+                    </label>
+
+                    <input
+                        type="number"
+                        id="splitDenominator"
+                        min="1"
+                        step="1"
+                    >
+
+                </div>
+
+                <label for="notes">
+                    Notes
+                </label>
+
+                <input
+                    type="text"
+                    id="notes"
+                    maxlength="500"
+                >
+
+                <label for="tags">
+                    Tags
+                </label>
+
+                <input
+                    type="text"
+                    id="tags"
+                    maxlength="500"
+                >
+
+                <div class="form-actions">
+
+                    <button
+                        type="button"
+                        id="cancelAddTransaction"
+                        class="secondary-button"
+                    >
+                        Cancel
+                    </button>
+
+                    <button
+                        type="submit"
+                        class="primary-button"
+                    >
+                        Add Transaction
+                    </button>
+
+                </div>
+
+            </form>
+        </div>
+    </div>
+
+    <section class="card">
+        <div class="section-header">
+            <h2>Transactions</h2>
+
+            <button
+                type="button"
+                id="openAddTransaction"
+                class="primary-button"
+            >
+                + Add Transaction
+            </button>
+        </div>
+
+        <table>
+            <thead>
+                <tr>
+                    <th>Date</th>
+                    <th>Type</th>
+                    <th>Symbol</th>
+                    <th>Quantity</th>
+                    <th>Price</th>
+                    <th>Fees</th>
+                    <th>Split</th>
+                    <th>Notes</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+
+            <tbody id="tradesBody"></tbody>
+        </table>
+    </section>
+</main>
+
+<!-- Holding Trades Modal -->
+<div id="holdingTradesModal" class="modal hidden">
+    <div class="modal-content holding-trades-modal-content">
+
+        <button
+            type="button"
+            class="close"
+            id="closeHoldingTradesModal"
+            aria-label="Close"
+        >
+            &times;
+        </button>
+
+        <h2 id="holdingTradesTitle">
+            Trades
+        </h2>
+
+        <div id="holdingTradesSummary" class="holding-trades-summary"></div>
+
+        <div class="holding-trades-table-wrapper">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Date</th>
+                        <th>Type</th>
+                        <th>Current Qty.</th>
+                        <th>Original Qty.</th>
+                        <th>Price</th>
+                        <th>Split</th>
+                        <th>Notes</th>
+                    </tr>
+                </thead>
+
+                <tbody id="holdingTradesBody"></tbody>
+            </table>
+        </div>
+
+    </div>
+</div>
+
+
+<!-- Portfolio-wide R Level Tracker -->
+<div id="rTrackerModal" class="modal hidden">
+
+    <div class="modal-content r-tracker-modal-content">
+
+        <button
+            type="button"
+            class="close"
+            id="closeRTrackerModal"
+            aria-label="Close"
+        >
+            &times;
+        </button>
+
+        <h2>R Level Tracker</h2>
+
+        <p class="help">
+            Automatically tracks all current portfolio holdings.
+            Click an R level to mark it as reached.
+        </p>
+
+        <div class="r-tracker-table-wrapper">
+
+            <table id="rTrackerTable">
+
+                <thead>
+                    <tr>
+                        <th>Symbol</th>
+                        <th>Entry</th>
+                        <th>Stop Loss</th>
+                        <th>Last Price</th>
+                        <th class="r-tracker-r-header">1R</th>
+                        <th class="r-tracker-r-header">2R</th>
+                        <th class="r-tracker-r-header">3R</th>
+                        <th class="r-tracker-r-header">4R</th>
+                        <th class="r-tracker-r-header">5R</th>
+                    </tr>
+                </thead>
+
+                <tbody id="rTrackerBody"></tbody>
+
+            </table>
+
+            <div class="r-tracker-pagination">
+
+            <button
+                type="button"
+                id="rTrackerPrevious"
+                class="secondary-button"
+            >
+                &larr; Previous 5R
+            </button>
+
+            <span id="rTrackerPageLabel">1R – 5R</span>
+
+            <button
+                type="button"
+                id="rTrackerNext"
+                class="secondary-button"
+            >
+                Next 5R &rarr;
+            </button>
+
+        </div>
+
+        </div>
+
+        <div
+            id="rTrackerEmpty"
+            class="r-tracker-empty hidden"
+        >
+            No active holdings in this portfolio.
+        </div>
+
+        <div
+            id="rTrackerStatus"
+            class="help"
+            aria-live="polite"
+        ></div>
+
+    </div>
+
+</div>
+
+<!-- New Portfolio Modal -->
+<div id="modal" class="modal hidden">
+    <div class="modal-content">
+        <button class="close" id="closeModal">&times;</button>
+
+        <h2>New Portfolio</h2>
+
+        <form id="portfolioForm">
+
+            <label for="portfolioName">Name</label>
+            <input
+                type="text"
+                id="portfolioName"
+                maxlength="100"
+                required
+            >
+
+            <label for="portfolioCurrency">Currency</label>
+            <select id="portfolioCurrency">
+                <option value="USD">USD</option>
+                <option value="INR">INR</option>
+            </select>
+
+            <label for="portfolioInitialCapital">
+                Initial Capital (Optional)
+            </label>
+
+            <input
+                type="number"
+                id="portfolioInitialCapital"
+                min="0.01"
+                step="any"
+                placeholder="Leave blank to disable capital tracking"
+            >
+
+            <p class="help">
+                Enter the original starting capital to enable
+                portfolio equity and drawdown tracking.
+            </p>
+
+            <button type="submit">Create Portfolio</button>
+        </form>
+    </div>
+</div>
+
+<!-- Edit Transaction Modal -->
+<div id="editModal" class="modal hidden">
+    <div class="modal-content">
+
+        <button class="close" id="closeEditModal">&times;</button>
+
+        <h2>Edit Transaction</h2>
+
+        <form id="editTradeForm">
+
+            <input type="hidden" id="editTradeId">
+
+            <label for="editTradeDate">Date</label>
+            <input
+                type="date"
+                id="editTradeDate"
+                required
+            >
+
+            <label for="editTradeType">Type</label>
+            <select id="editTradeType">
+                <option value="BUY">Buy</option>
+                <option value="SELL">Sell</option>
+                <option value="SPLIT">Stock Split</option>
+            </select>
+
+            <label for="editSymbol">Symbol</label>
+            <input
+                type="text"
+                id="editSymbol"
+                maxlength="20"
+                required
+            >
+
+            <div id="editNormalTradeFields">
+
+                <label for="editQuantity">Quantity</label>
+                <input
+                    type="number"
+                    id="editQuantity"
+                    step="0.000001"
+                    min="0"
+                >
+
+                <label for="editPrice">Price / Share</label>
+                <input
+                    type="number"
+                    id="editPrice"
+                    step="0.000001"
+                    min="0"
+                >
+
+                <label for="editFees">
+                    Transaction Fees
+                </label>
+
+                <input
+                    type="number"
+                    id="editFees"
+                    min="0"
+                    step="0.01"
+                >
+
+            </div>
+
+            <div id="editSplitFields" class="hidden">
+
+                <label for="editSplitNumerator">
+                    New Shares
+                </label>
+
+                <input
+                    type="number"
+                    id="editSplitNumerator"
+                    min="1"
+                    step="1"
+                >
+
+                <label for="editSplitDenominator">
+                    Old Shares
+                </label>
+
+                <input
+                    type="number"
+                    id="editSplitDenominator"
+                    min="1"
+                    step="1"
+                >
+
+            </div>
+
+            <label for="editNotes">Notes</label>
+            <input
+                type="text"
+                id="editNotes"
+                maxlength="500"
+            >
+
+            <label for="editTags">Tags</label>
+            <input
+                type="text"
+                id="editTags"
+                maxlength="500"
+            >
+
+            <button type="submit">
+                Save Changes
+            </button>
+
+        </form>
+    </div>
+</div>
+
+
+<div id="portfolioFeesModal" class="modal hidden">
+    <div class="modal-content">
+
+        <button
+            type="button"
+            class="close"
+            id="closePortfolioFees"
+        >
+            &times;
+        </button>
+
+        <h2>Transaction Fee Settings</h2>
+
+        <form id="portfolioFeesForm">
+
+            <label for="feeType">
+                Fee Calculation Method
+            </label>
+
+            <select id="feeType">
+                <option value="NONE">No Fees</option>
+                <option value="PER_TRADE">
+                    Fixed Fee Per Transaction
+                </option>
+                <option value="PER_SHARE">
+                    Fee Per Share
+                </option>
+                <option value="PERCENT">
+                    Percentage of Transaction Value
+                </option>
+            </select>
+
+            <label for="feeValue">
+                Fee Value
+            </label>
+
+            <input
+                type="number"
+                id="feeValue"
+                min="0"
+                step="0.000001"
+                value="0"
+            >
+
+            <small id="feeHelp" class="form-help">
+                No transaction fees.
+            </small>
+
+            <div class="modal-actions">
+
+                <button
+                    type="button"
+                    class="secondary-button"
+                    id="cancelPortfolioFees"
+                >
+                    Cancel
+                </button>
+
+                <button
+                    type="submit"
+                    class="primary-button"
+                >
+                    Save Settings
+                </button>
+
+            </div>
+
+        </form>
+
+    </div>
+</div>
+
+<div id="capitalTransactionModal" class="modal hidden">
+    <div class="modal-content">
+
+        <button
+            type="button"
+            class="close"
+            id="closeCapitalTransaction"
+        >
+            &times;
+        </button>
+
+        <h2 id="capitalTransactionTitle">
+            Deposit
+        </h2>
+
+        <form id="capitalTransactionForm">
+
+            <input
+                type="hidden"
+                id="capitalTransactionType"
+            >
+
+            <label for="capitalTransactionDate">
+                Date
+            </label>
+
+            <input
+                type="date"
+                id="capitalTransactionDate"
+                required
+            >
+
+            <label for="capitalTransactionAmount">
+                Amount
+            </label>
+
+            <input
+                type="number"
+                id="capitalTransactionAmount"
+                min="0.01"
+                step="any"
+                required
+            >
+
+            <label for="capitalTransactionNotes">
+                Notes (Optional)
+            </label>
+
+            <input
+                type="text"
+                id="capitalTransactionNotes"
+                maxlength="500"
+            >
+
+            <p class="help">
+                Capital movements do not directly affect
+                NAV or portfolio performance.
+            </p>
+
+            <div class="form-actions">
+
+                <button
+                    type="button"
+                    id="cancelCapitalTransaction"
+                    class="secondary-button"
+                >
+                    Cancel
+                </button>
+
+                <button
+                    type="submit"
+                    class="primary-button"
+                >
+                    Save Transaction
+                </button>
+
+            </div>
+
+        </form>
+    </div>
+</div>
+
+<div
+    id="capitalModal"
+    class="modal hidden"
+>
+    <div class="modal-content">
+
+        <button
+            type="button"
+            class="close"
+            id="closeCapitalModal"
+        >
+            &times;
+        </button>
+
+        <h2>Portfolio Capital</h2>
+
+        <form id="capitalForm">
+
+            <label for="initialCapital">
+                Initial Capital
+            </label>
+
+            <input
+                type="number"
+                id="initialCapital"
+                min="0.01"
+                step="any"
+                placeholder="Enter initial capital"
+            >
+
+            <p class="help">
+                Leave blank to disable capital tracking.
+                Changing capital resets the equity peak
+                history for this portfolio.
+            </p>
+
+            <div class="form-actions">
+
+                <button
+                    type="button"
+                    id="cancelCapital"
+                    class="secondary-button"
+                >
+                    Cancel
+                </button>
+
+                <button
+                    type="submit"
+                    class="primary-button"
+                >
+                    Save Capital
+                </button>
+
+            </div>
+
+        </form>
+    </div>
+</div>
+
+<!-- Delete Portfolio Modal -->
+
+<div id="deletePortfolioModal" class="modal hidden">
+
+    <div class="modal-content delete-portfolio-modal">
+
+        <button
+            type="button"
+            class="close"
+            id="closeDeletePortfolio"
+            aria-label="Close"
+        >
+            &times;
+        </button>
+
+        <!-- Step 1 -->
+
+        <section id="deletePortfolioStep1">
+
+            <h2>Delete Portfolio?</h2>
+
+            <div class="delete-warning">
+                <strong>Warning: This action is permanent.</strong>
+
+                <p>
+                    You are about to permanently delete
+                    the portfolio:
+                </p>
+
+                <strong id="deletePortfolioName"></strong>
+
+                <p>
+                    All associated data will be deleted,
+                    including trades, capital transactions,
+                    portfolio history and configurations.
+                </p>
+
+                <p>
+                    This action cannot be undone.
+                </p>
+            </div>
+
+            <div class="form-actions">
+
+                <button
+                    type="button"
+                    id="cancelDeletePortfolio"
+                    class="secondary-button"
+                >
+                    Cancel
+                </button>
+
+                <button
+                    type="button"
+                    id="continueDeletePortfolio"
+                    class="danger-button"
+                >
+                    Continue
+                </button>
+
+            </div>
+
+        </section>
+
+        <!-- Step 2 -->
+
+        <section id="deletePortfolioStep2" class="hidden">
+
+            <h2>Confirm Permanent Deletion</h2>
+
+            <p class="help">
+                To permanently delete this portfolio,
+                enter its exact name and today's date.
+            </p>
+
+            <form id="deletePortfolioForm">
+
+                <label for="confirmPortfolioName">
+                    Portfolio Name
+                </label>
+
+                <input
+                    type="text"
+                    id="confirmPortfolioName"
+                    autocomplete="off"
+                    required
+                >
+
+                <label for="confirmPortfolioDate">
+                    Today's Date (YYYY-MM-DD)
+                </label>
+
+                <input
+                    type="text"
+                    id="confirmPortfolioDate"
+                    placeholder="YYYY-MM-DD"
+                    autocomplete="off"
+                    pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}"
+                    required
+                >
+
+                <div class="form-actions">
+
+                    <button
+                        type="button"
+                        id="backDeletePortfolio"
+                        class="secondary-button"
+                    >
+                        Back
+                    </button>
+
+                    <button
+                        type="submit"
+                        id="confirmDeletePortfolio"
+                        class="danger-button"
+                    >
+                        Delete Portfolio Permanently
+                    </button>
+
+                </div>
+
+            </form>
+
+        </section>
+
+    </div>
+
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
+
