@@ -3250,7 +3250,7 @@ function renderTrades(
     if (trades.length === 0) {
         tbody.innerHTML = `
             <tr>
-                <td colspan="9">
+                <td colspan="12">
                     No transactions.
                 </td>
             </tr>
@@ -3273,33 +3273,25 @@ function renderTrades(
 
         row.innerHTML = `
             <td>
-                ${escapeHtml(
-                    trade.trade_date
-                )}
+                ${escapeHtml(trade.trade_date)}
             </td>
-
+        
             <td>
-                ${escapeHtml(
-                    trade.type
-                )}
+                ${escapeHtml(trade.type)}
             </td>
-
+        
             <td>
-                ${escapeHtml(
-                    trade.symbol
-                )}
+                ${escapeHtml(trade.symbol)}
             </td>
-
+        
             <td>
                 ${
                     trade.quantity == null
                         ? ""
-                        : formatNumber(
-                            trade.quantity
-                        )
+                        : formatNumber(trade.quantity)
                 }
             </td>
-
+        
             <td>
                 ${
                     trade.price == null
@@ -3310,24 +3302,56 @@ function renderTrades(
                         )
                 }
             </td>
-
+        
             <td>
                 ${formatMoney(
                     trade.fees || 0,
                     trade.currency
                 )}
             </td>
-
-            <td>${split}</td>
-
-            <td>
-                ${escapeHtml(
-                    trade.notes || ""
-                )}
+        
+            <td class=${trade.type === "SELL" && trade.realized_pl >= 0 ? "positive":"negative"}>
+                ${
+                    trade.type === "SELL" &&
+                    trade.realized_pl != null
+                        ? formatSignedMoney(
+                            trade.realized_pl,
+                            trade.currency
+                        )
+                        : ""
+                }
             </td>
-
+        
+            <td class=${trade.type === "SELL" && trade.realized_pl >= 0 ? "positive":"negative"}>
+                ${
+                    trade.type === "SELL" &&
+                    trade.realized_pl_percent != null
+                        ? formatSignedPercent(
+                            trade.realized_pl_percent
+                        )
+                        : ""
+                }
+            </td>
+        
+            <td>
+                ${
+                    trade.type === "SELL" &&
+                    trade.realized_r != null
+                        ? (
+                            `${trade.realized_r > 0 ? "+" : ""}` +
+                            `${trade.realized_r.toFixed(2)}R`
+                        )
+                        : ""
+                }
+            </td>
+        
+            <td>${split}</td>
+        
+            <td>
+                ${escapeHtml(trade.notes || "")}
+            </td>
+        
             <td class="actions">
-
                 <button
                     type="button"
                     class="edit-button"
@@ -3336,7 +3360,7 @@ function renderTrades(
                 >
                     ✏️
                 </button>
-
+        
                 <button
                     type="button"
                     class="delete-button"
@@ -3345,7 +3369,6 @@ function renderTrades(
                 >
                     ❌
                 </button>
-
             </td>
         `;
 
@@ -6072,7 +6095,7 @@ document.addEventListener(
 		    document.getElementById("holdingsTable");
 
 		// Hidden by default
-		holdingsTable.classList.remove("show-r-multiple");
+		//holdingsTable.classList.remove("show-r-multiple");
 
 		rMultipleToggle.addEventListener(
 		    "change",
