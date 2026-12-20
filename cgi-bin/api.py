@@ -206,42 +206,6 @@ def init_db(db):
                 ON DELETE CASCADE
         );
 
-        CREATE TABLE IF NOT EXISTS holding_r_levels (
-		    portfolio_id INTEGER NOT NULL,
-		    symbol TEXT NOT NULL,
-
-		    buy_point REAL NOT NULL,
-		    initial_stop REAL,
-		    current_stop REAL,
-
-		    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-
-		    PRIMARY KEY (portfolio_id, symbol),
-
-		    FOREIGN KEY(portfolio_id)
-		        REFERENCES portfolios(id)
-		        ON DELETE CASCADE
-		);
-
-
-        CREATE TABLE IF NOT EXISTS r_level_progress (
-            portfolio_id INTEGER NOT NULL,
-            symbol TEXT NOT NULL,
-            r_level INTEGER NOT NULL,
-            reached INTEGER NOT NULL DEFAULT 1,
-            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-
-            PRIMARY KEY (portfolio_id, symbol, r_level),
-
-            FOREIGN KEY(portfolio_id)
-                REFERENCES portfolios(id)
-                ON DELETE CASCADE
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_r_level_progress_portfolio
-        ON r_level_progress(portfolio_id, symbol);
-
-
         CREATE TABLE IF NOT EXISTS portfolio_equity_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             portfolio_id INTEGER NOT NULL,
@@ -890,63 +854,6 @@ def rebuild_fifo(db, portfolio_id):
     # If we reach this point the entire portfolio is valid.
     return lots_by_symbol
 
-
-def cleanup_closed_r_positions(db, portfolio_id, lots_by_symbol):
-    """
-    Remove R configuration and reached-level history
-    for symbols that no longer have an open position.
-    """
-
-    open_symbols = set()
-
-    for symbol, lots in lots_by_symbol.items():
-        quantity = sum(
-            float(lot["quantity"])
-            for lot in lots
-            if float(lot["quantity"]) > EPSILON
-        )
-
-        if quantity > EPSILON:
-            open_symbols.add(symbol)
-
-    rows = db.execute("""
-        SELECT symbol
-        FROM holding_r_levels
-        WHERE portfolio_id = ?
-    """, (portfolio_id,)).fetchall()
-
-    configured_symbols = {
-        row["symbol"] for row in rows
-    }
-
-    rows = db.execute("""
-        SELECT DISTINCT symbol
-        FROM r_level_progress
-        WHERE portfolio_id = ?
-    """, (portfolio_id,)).fetchall()
-
-    tracked_symbols = {
-        row["symbol"] for row in rows
-    }
-
-    closed_symbols = (
-        configured_symbols | tracked_symbols
-    ) - open_symbols
-
-    for symbol in closed_symbols:
-        db.execute("""
-            DELETE FROM r_level_progress
-            WHERE portfolio_id = ?
-              AND symbol = ?
-        """, (portfolio_id, symbol))
-
-        db.execute("""
-            DELETE FROM holding_r_levels
-            WHERE portfolio_id = ?
-              AND symbol = ?
-        """, (portfolio_id, symbol))
-
-
 def get_portfolio_metrics(
     db,
     portfolio_id,
@@ -1296,10 +1203,12 @@ def get_portfolio_metrics(
 
 def sync_trade_r_episodes(db, portfolio_id):
     """
-    Persist reconstructed episode metadata.
+    Reconstruct and persist episode metadata.
 
-    Used inside transaction creation.
-    Does not archive closed episodes.
+    Episode management is retained as shared position
+    lifecycle infrastructure.
+
+    No legacy or intermediate R configuration is used.
     """
 
     episodes = trade_r.build_trade_episodes(
@@ -1313,14 +1222,7 @@ def sync_trade_r_episodes(db, portfolio_id):
             episode
         )
 
-        if episode["status"] == "OPEN":
-            trade_r.refresh_episode_config(
-                db,
-                episode
-            )
-
     return episodes
-
 
 def create_trade(db, data):
     portfolio_id = as_positive_int(
@@ -1386,38 +1288,33 @@ def create_trade(db, data):
 
         fees = 0.0
 
-    try:
-        db.execute("BEGIN IMMEDIATE")
-
-        # Reconstruct existing episodes BEFORE inserting
-        # the new transaction.
-        #
-        # This is important because an existing legacy
-        # symbol-level configuration must be associated
-        # with its active episode before a closing SELL.
-        existing_episodes = trade_r.build_trade_episodes(
-            db,
-            portfolio_id
-        )
-
-        for episode in existing_episodes:
-            if episode["status"] == "OPEN":
-                trade_r.persist_episode_metadata(
-                    db,
-                    episode
+        try:
+            db.execute("BEGIN IMMEDIATE")
+    
+            # -------------------------------------------------
+            # 1. Insert the transaction.
+            # -------------------------------------------------
+    
+            cursor = db.execute("""
+                INSERT INTO trades(
+                    portfolio_id,
+                    trade_date,
+                    symbol,
+                    type,
+                    quantity,
+                    price,
+                    fees,
+                    split_numerator,
+                    split_denominator,
+                    notes,
+                    tags
                 )
-
-                trade_r.migrate_legacy_episode_config(
-                    db,
-                    episode
-                )
-
-        cursor = db.execute("""
-            INSERT INTO trades(
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
                 portfolio_id,
                 trade_date,
                 symbol,
-                type,
+                trade_type,
                 quantity,
                 price,
                 fees,
@@ -1425,123 +1322,70 @@ def create_trade(db, data):
                 split_denominator,
                 notes,
                 tags
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            portfolio_id,
-            trade_date,
-            symbol,
-            trade_type,
-            quantity,
-            price,
-            fees,
-            split_numerator,
-            split_denominator,
-            notes,
-            tags
-        ))
-
-        trade_id = cursor.lastrowid
-
-        # Keep the existing FIFO engine unchanged.
-        lots_by_symbol = rebuild_fifo(
-            db,
-            portfolio_id
-        )
-
-        # Reconstruct episodes AFTER the new transaction.
-        episodes = trade_r.build_trade_episodes(
-            db,
-            portfolio_id
-        )
-
-        for episode in episodes:
-
-            if episode["status"] == "OPEN":
-
-                trade_r.persist_episode_metadata(
-                    db,
-                    episode
-                )
-
-                if (
-                    trade_type == "SPLIT"
-                    and episode["symbol"] == symbol
-                ):
-                    multiplier = (
-                        float(split_numerator) /
-                        float(split_denominator)
-                    )
-
-                    trade_r.adjust_episode_stop_for_split(
-                        db,
-                        episode["episode_id"],
-                        multiplier
-                    )
-
-                trade_r.refresh_episode_config(
-                    db,
-                    episode
-                )
-
-                continue
-
-            # Only archive a newly closed episode when
-            # this newly inserted SELL is its closing SELL.
-            if (
-                episode["status"] == "CLOSED"
-                and episode["closing_sell_trade_id"] == trade_id
-            ):
-
-                config = trade_r.get_episode_config(
-                    db,
-                    episode["episode_id"]
-                )
-
-                trade_r.archive_closed_episode(
-                    db,
-                    episode,
-                    config
-                )
-
-                # Old progress is symbol-based, so reset it
-                # when the position closes. Historical risk
-                # data is preserved separately.
-                db.execute("""
-                    DELETE FROM r_level_progress
-                    WHERE portfolio_id = ?
-                      AND symbol = ?
-                """, (
-                    portfolio_id,
-                    symbol
-
-                        ))
-
-                # Independently adjust every configured BUY lot
-        # affected by this stock split.
-        if trade_type == "SPLIT":
-            multiplier = (
-                float(split_numerator) /
-                float(split_denominator)
-            )
-
-            trade_r.adjust_trade_lot_stops_for_split(
+            ))
+    
+            trade_id = cursor.lastrowid
+    
+            # -------------------------------------------------
+            # 2. Rebuild authoritative FIFO allocations.
+            # -------------------------------------------------
+    
+            rebuild_fifo(
                 db,
-                portfolio_id,
-                symbol,
-                multiplier,
-                trade_id
+                portfolio_id
             )
+    
+            # -------------------------------------------------
+            # 3. Reconstruct and persist episode metadata.
+            # -------------------------------------------------
+    
+            sync_trade_r_episodes(
+                db,
+                portfolio_id
+            )
+    
+            # -------------------------------------------------
+            # 4. Adjust individual BUY-lot stops for splits.
+            # -------------------------------------------------
+    
+            if trade_type == "SPLIT":
+    
+                multiplier = (
+                    float(split_numerator) /
+                    float(split_denominator)
+                )
+    
+                trade_r.adjust_trade_lot_stops_for_split(
+                    db,
+                    portfolio_id,
+                    symbol,
+                    multiplier,
+                    trade_id
+                )
+    
+            # -------------------------------------------------
+            # 5. Archive R-level progress for fully closed
+            #    BUY lots.
+            # -------------------------------------------------
+    
+            trade_r.archive_closed_trade_lot_r_progress(
+                db,
+                portfolio_id
+            )
+    
+            # -------------------------------------------------
+            # 6. Commit everything atomically.
+            # -------------------------------------------------
+    
+            db.commit()
 
-        db.commit()
-
-    except ValueError as exc:
-        db.rollback()
-        error(str(exc), 409)
-
-    except sqlite3.Error as exc:
-        db.rollback()
-        error(f"Database error: {exc}", 500)
+        except ValueError as exc:
+            db.rollback()
+            error(str(exc), 409)
+    
+        except sqlite3.Error as exc:
+            db.rollback()
+            error(f"Database error: {exc}", 500)
 
     row = db.execute("""
         SELECT *
@@ -3344,138 +3188,6 @@ def get_trade_lot_performance_metrics_api(db, data):
 # R Multiple configuration
 # ------------------------------------------------------------
 
-def get_r_levels(db, portfolio_id):
-    get_portfolio(db, portfolio_id)
-
-    episodes = trade_r.build_trade_episodes(
-        db,
-        portfolio_id
-    )
-
-    configs = {}
-
-    active_symbols = {
-        episode["symbol"]
-        for episode in episodes
-        if episode["status"] == "OPEN"
-    }
-
-    for episode in episodes:
-        if episode["status"] != "OPEN":
-            continue
-
-        config = trade_r.get_episode_config(
-            db,
-            episode["episode_id"]
-        )
-
-        if config:
-            configs[episode["symbol"]] = {
-                "buy_point": config["entry_price"],
-                "initial_stop": config["initial_stop"],
-                "current_stop": config["current_stop"],
-                "episode_id": episode["episode_id"]
-            }
-
-    # Backward compatibility for existing active positions
-    # that have not yet had their configuration migrated.
-    legacy_rows = db.execute("""
-        SELECT symbol, buy_point, initial_stop, current_stop
-        FROM holding_r_levels
-        WHERE portfolio_id = ?
-    """, (portfolio_id,)).fetchall()
-
-    for row in legacy_rows:
-        if row["symbol"] in active_symbols and row["symbol"] not in configs:
-            configs[row["symbol"]] = {
-                "buy_point": row["buy_point"],
-                "initial_stop": row["initial_stop"],
-                "current_stop": row["current_stop"]
-            }
-
-    return configs
-
-def save_r_level(db, data):
-    portfolio_id = as_positive_int(
-        required(data, "portfolio_id"),
-        "portfolio_id"
-    )
-
-    get_portfolio(db, portfolio_id)
-
-    symbol = validate_symbol(
-        required(data, "symbol")
-    )
-
-    buy_point = as_positive_float(
-        required(data, "buy_point"),
-        "buy_point"
-    )
-
-    initial_stop = as_positive_float(
-        required(data, "initial_stop"),
-        "initial_stop"
-    )
-
-    if initial_stop >= buy_point:
-        error("Initial Stop must be below Buy Point.")
-
-    current_stop = data.get("current_stop")
-
-    if current_stop is None:
-        current_stop = initial_stop
-    else:
-        current_stop = as_positive_float(
-            current_stop,
-            "current_stop"
-        )
-
-    episode = trade_r.get_active_episode(
-        db,
-        portfolio_id,
-        symbol
-    )
-
-    if not episode:
-        error(
-            "Cannot configure R tracking without an active position.",
-            409
-        )
-
-    try:
-        db.execute("BEGIN IMMEDIATE")
-
-        trade_r.persist_episode_metadata(
-            db,
-            episode
-        )
-
-        trade_r.save_episode_config(
-            db,
-            episode,
-            buy_point,
-            initial_stop,
-            current_stop
-        )
-
-        db.commit()
-
-    except (ValueError, sqlite3.Error) as exc:
-        db.rollback()
-        error(str(exc), 409)
-
-    return {
-        "portfolio_id": portfolio_id,
-        "symbol": symbol,
-        "episode_id": episode["episode_id"],
-        "config": {
-            "buy_point": buy_point,
-            "initial_stop": initial_stop,
-            "current_stop": current_stop
-        }
-    }
-
-
 def get_r_tracker(db, data):
 
     portfolio_id = as_positive_int(
@@ -4551,28 +4263,6 @@ def main():
         elif action == "update_trade_lot_stop":
 
             result = update_trade_lot_stop_api(
-                db,
-                request
-            )
-
-        elif action == "r_levels":
-
-            portfolio_id = as_positive_int(
-                required(request, "portfolio_id"),
-                "portfolio_id"
-            )
-
-            result = {
-                "portfolio_id": portfolio_id,
-                "configs": get_r_levels(
-                    db,
-                    portfolio_id
-                )
-            }
-
-        elif action == "save_r_level":
-
-            result = save_r_level(
                 db,
                 request
             )
