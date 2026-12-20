@@ -976,6 +976,83 @@ def get_trade_lot_config(db, buy_trade_id):
     return dict(row) if row else None
 
 
+def archive_closed_trade_lot_r_progress(
+    db,
+    portfolio_id,
+    symbol=None
+):
+    """
+    Archive R-level progress for fully closed BUY lots.
+
+    Permanent lot configurations are never deleted.
+
+    This function must be called inside the transaction
+    that updates/rebuilds FIFO allocations.
+
+    Partially sold lots retain their active progress.
+
+    The operation is idempotent.
+    """
+
+    lots = build_trade_lots(
+        db,
+        portfolio_id,
+        symbol
+    )
+
+    archived_buy_ids = []
+
+    for lot in lots:
+
+        if float(lot["remaining_quantity"]) > EPSILON:
+            continue
+
+        buy_trade_id = int(lot["buy_trade_id"])
+
+        # Copy active progress into the historical table.
+        db.execute("""
+            INSERT OR IGNORE INTO
+                trade_lot_r_level_history (
+                    portfolio_id,
+                    buy_trade_id,
+                    r_level,
+                    reached,
+                    progress_updated_at
+                )
+            SELECT
+                portfolio_id,
+                buy_trade_id,
+                r_level,
+                reached,
+                updated_at
+            FROM trade_lot_r_level_progress
+            WHERE portfolio_id = ?
+              AND buy_trade_id = ?
+        """, (
+            portfolio_id,
+            buy_trade_id
+        ))
+
+        copied = db.execute(
+            "SELECT changes()"
+        ).fetchone()[0]
+
+        # Delete active progress only after the archive
+        # insertion has completed successfully.
+        db.execute("""
+            DELETE FROM trade_lot_r_level_progress
+            WHERE portfolio_id = ?
+              AND buy_trade_id = ?
+        """, (
+            portfolio_id,
+            buy_trade_id
+        ))
+
+        if copied > 0:
+            archived_buy_ids.append(buy_trade_id)
+
+    return archived_buy_ids
+
 def get_trade_lot_configs(db, portfolio_id, symbol=None):
     params = [portfolio_id]
     symbol_filter = ""
