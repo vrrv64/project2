@@ -1289,33 +1289,19 @@ def create_trade(db, data):
 
         fees = 0.0
 
-        try:
-            db.execute("BEGIN IMMEDIATE")
-    
-            # -------------------------------------------------
-            # 1. Insert the transaction.
-            # -------------------------------------------------
-    
-            cursor = db.execute("""
-                INSERT INTO trades(
-                    portfolio_id,
-                    trade_date,
-                    symbol,
-                    type,
-                    quantity,
-                    price,
-                    fees,
-                    split_numerator,
-                    split_denominator,
-                    notes,
-                    tags
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
+    try:
+        db.execute("BEGIN IMMEDIATE")
+
+        # -------------------------------------------------
+        # 1. Insert the transaction.
+        # -------------------------------------------------
+
+        cursor = db.execute("""
+            INSERT INTO trades(
                 portfolio_id,
                 trade_date,
                 symbol,
-                trade_type,
+                type,
                 quantity,
                 price,
                 fees,
@@ -1323,70 +1309,84 @@ def create_trade(db, data):
                 split_denominator,
                 notes,
                 tags
-            ))
-    
-            trade_id = cursor.lastrowid
-    
-            # -------------------------------------------------
-            # 2. Rebuild authoritative FIFO allocations.
-            # -------------------------------------------------
-    
-            rebuild_fifo(
-                db,
-                portfolio_id
             )
-    
-            # -------------------------------------------------
-            # 3. Reconstruct and persist episode metadata.
-            # -------------------------------------------------
-    
-            sync_trade_r_episodes(
-                db,
-                portfolio_id
-            )
-    
-            # -------------------------------------------------
-            # 4. Adjust individual BUY-lot stops for splits.
-            # -------------------------------------------------
-    
-            if trade_type == "SPLIT":
-    
-                multiplier = (
-                    float(split_numerator) /
-                    float(split_denominator)
-                )
-    
-                trade_r.adjust_trade_lot_stops_for_split(
-                    db,
-                    portfolio_id,
-                    symbol,
-                    multiplier,
-                    trade_id
-                )
-    
-            # -------------------------------------------------
-            # 5. Archive R-level progress for fully closed
-            #    BUY lots.
-            # -------------------------------------------------
-    
-            trade_r.archive_closed_trade_lot_r_progress(
-                db,
-                portfolio_id
-            )
-    
-            # -------------------------------------------------
-            # 6. Commit everything atomically.
-            # -------------------------------------------------
-    
-            db.commit()
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            portfolio_id,
+            trade_date,
+            symbol,
+            trade_type,
+            quantity,
+            price,
+            fees,
+            split_numerator,
+            split_denominator,
+            notes,
+            tags
+        ))
 
-        except ValueError as exc:
-            db.rollback()
-            error(str(exc), 409)
-    
-        except sqlite3.Error as exc:
-            db.rollback()
-            error(f"Database error: {exc}", 500)
+        trade_id = cursor.lastrowid
+
+        # -------------------------------------------------
+        # 2. Rebuild authoritative FIFO allocations.
+        # -------------------------------------------------
+
+        rebuild_fifo(
+            db,
+            portfolio_id
+        )
+
+        # -------------------------------------------------
+        # 3. Reconstruct and persist episode metadata.
+        # -------------------------------------------------
+
+        sync_trade_r_episodes(
+            db,
+            portfolio_id
+        )
+
+        # -------------------------------------------------
+        # 4. Adjust individual BUY-lot stops for splits.
+        # -------------------------------------------------
+
+        if trade_type == "SPLIT":
+
+            multiplier = (
+                float(split_numerator) /
+                float(split_denominator)
+            )
+
+            trade_r.adjust_trade_lot_stops_for_split(
+                db,
+                portfolio_id,
+                symbol,
+                multiplier,
+                trade_id
+            )
+
+        # -------------------------------------------------
+        # 5. Archive R-level progress for fully closed
+        #    BUY lots.
+        # -------------------------------------------------
+
+        trade_r.archive_closed_trade_lot_r_progress(
+            db,
+            portfolio_id
+        )
+
+        # -------------------------------------------------
+        # 6. Commit everything atomically.
+        # -------------------------------------------------
+
+        db.commit()
+
+    except ValueError as exc:
+        db.rollback()
+        error(str(exc), 409)
+
+    except sqlite3.Error as exc:
+        db.rollback()
+        error(f"Database error: {exc}", 500)
 
     row = db.execute("""
         SELECT *
