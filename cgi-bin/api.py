@@ -554,13 +554,6 @@ def delete_portfolio(db, data):
             )
         """, (portfolio_id,))
 
-        # Remove trade R episodes before deleting trades.
-        # Their child configurations and mappings cascade.
-        db.execute("""
-            DELETE FROM trade_r_episodes
-            WHERE portfolio_id = ?
-        """, (portfolio_id,))
-
         # Remove all trades.
         # FIFO allocations and trade-lot R progress cascade.
         db.execute("""
@@ -1202,29 +1195,6 @@ def get_portfolio_metrics(
         "portfolio_realized_profit": portfolio_realized_profit,
     }
 
-def sync_trade_r_episodes(db, portfolio_id):
-    """
-    Reconstruct and persist episode metadata.
-
-    Episode management is retained as shared position
-    lifecycle infrastructure.
-
-    No legacy or intermediate R configuration is used.
-    """
-
-    episodes = trade_r.build_trade_episodes(
-        db,
-        portfolio_id
-    )
-
-    for episode in episodes:
-        trade_r.persist_episode_metadata(
-            db,
-            episode
-        )
-
-    return episodes
-
 def create_trade(db, data):
     portfolio_id = as_positive_int(
         required(data, "portfolio_id"),
@@ -1337,16 +1307,7 @@ def create_trade(db, data):
         )
 
         # -------------------------------------------------
-        # 3. Reconstruct and persist episode metadata.
-        # -------------------------------------------------
-
-        sync_trade_r_episodes(
-            db,
-            portfolio_id
-        )
-
-        # -------------------------------------------------
-        # 4. Adjust individual BUY-lot stops for splits.
+        # 3. Adjust individual BUY-lot stops for splits.
         # -------------------------------------------------
 
         if trade_type == "SPLIT":
@@ -1365,7 +1326,7 @@ def create_trade(db, data):
             )
 
         # -------------------------------------------------
-        # 5. Archive R-level progress for fully closed
+        # 4. Archive R-level progress for fully closed
         #    BUY lots.
         # -------------------------------------------------
 
@@ -1375,7 +1336,7 @@ def create_trade(db, data):
         )
 
         # -------------------------------------------------
-        # 6. Commit everything atomically.
+        # 5. Commit everything atomically.
         # -------------------------------------------------
 
         db.commit()
@@ -3065,18 +3026,6 @@ def get_trade_lots_api(db, data):
     # Rebuild authoritative FIFO allocations.
     rebuild_fifo(db, portfolio_id)
 
-    # Ensure episode-to-BUY relationships exist.
-    episodes = trade_r.build_trade_episodes(
-        db,
-        portfolio_id
-    )
-
-    for episode in episodes:
-        trade_r.persist_episode_metadata(
-            db,
-            episode
-        )
-
     result = trade_r.get_trade_lot_performance(
         db,
         portfolio_id,
@@ -3133,17 +3082,6 @@ def save_trade_lot_r_config(db, data):
 
     try:
         db.execute("BEGIN IMMEDIATE")
-
-        episodes = trade_r.build_trade_episodes(
-            db,
-            portfolio_id
-        )
-
-        for episode in episodes:
-            trade_r.persist_episode_metadata(
-                db,
-                episode
-            )
 
         config = trade_r.save_trade_lot_config(
             db,
@@ -3249,17 +3187,6 @@ def get_trade_lot_performance_metrics_api(db, data):
     try:
         rebuild_fifo(db, portfolio_id)
 
-        episodes = trade_r.build_trade_episodes(
-            db,
-            portfolio_id
-        )
-
-        for episode in episodes:
-            trade_r.persist_episode_metadata(
-                db,
-                episode
-            )
-
         metrics = trade_r.get_trade_lot_performance_metrics(
             db,
             portfolio_id
@@ -3292,18 +3219,6 @@ def get_r_tracker(db, data):
 
     # Rebuild authoritative FIFO allocations.
     rebuild_fifo(db, portfolio_id)
-
-    # Ensure episode-to-BUY relationships exist.
-    episodes = trade_r.build_trade_episodes(
-        db,
-        portfolio_id
-    )
-
-    for episode in episodes:
-        trade_r.persist_episode_metadata(
-            db,
-            episode
-        )
 
     # Reuse the existing individual BUY-lot reconstruction.
     all_lots = trade_r.get_trade_lot_performance(
