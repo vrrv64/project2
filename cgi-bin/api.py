@@ -707,6 +707,181 @@ def save_portfolio_fees(db, data):
         "fee_value": fee_value
     }
 
+def get_allocated_buy_fee(
+    db,
+    buy_trade_id,
+    sell_trade_id,
+    allocated_quantity
+):
+    """
+    Allocate BUY fees proportionately to the quantity sold.
+
+    Stock splits are accounted for so that the original
+    BUY fee remains correctly distributed across the
+    adjusted share quantity.
+    """
+
+    buy = db.execute("""
+        SELECT
+            id,
+            symbol,
+            trade_date,
+            quantity,
+            fees
+        FROM trades
+        WHERE id = ?
+          AND type = 'BUY'
+    """, (buy_trade_id,)).fetchone()
+
+    sell = db.execute("""
+        SELECT id, trade_date
+        FROM trades
+        WHERE id = ?
+          AND type = 'SELL'
+    """, (sell_trade_id,)).fetchone()
+
+    if not buy or not sell:
+        return 0.0
+
+    original_quantity = float(buy["quantity"])
+    original_fees = float(buy["fees"] or 0)
+
+    if original_quantity <= EPSILON:
+        return 0.0
+
+    # Account for splits occurring after the BUY
+    # and before the SELL.
+    splits = db.execute("""
+        SELECT
+            split_numerator,
+            split_denominator
+        FROM trades
+        WHERE portfolio_id = (
+            SELECT portfolio_id
+            FROM trades
+            WHERE id = ?
+        )
+          AND symbol = ?
+          AND type = 'SPLIT'
+          AND (
+              trade_date > ?
+              OR (
+                  trade_date = ?
+                  AND id > ?
+              )
+          )
+          AND (
+              trade_date < ?
+              OR (
+                  trade_date = ?
+                  AND id < ?
+              )
+          )
+        ORDER BY trade_date, id
+    """, (
+        buy_trade_id,
+        buy["symbol"],
+        buy["trade_date"],
+        buy["trade_date"],
+        buy_trade_id,
+        sell["trade_date"],
+        sell["trade_date"],
+        sell_trade_id
+    )).fetchall()
+
+    split_multiplier = 1.0
+
+    for split in splits:
+        split_multiplier *= (
+            float(split["split_numerator"])
+            / float(split["split_denominator"])
+        )
+
+    adjusted_quantity = (
+        original_quantity * split_multiplier
+    )
+
+    if adjusted_quantity <= EPSILON:
+        return 0.0
+
+    fee_per_share = (
+        original_fees / adjusted_quantity
+    )
+
+    return (
+        fee_per_share * float(allocated_quantity)
+    )
+
+
+def calculate_sell_realized_pl(db, sell_trade_id):
+    """
+    Calculate fee-inclusive realized P/L for one SELL.
+
+    Includes:
+        - Gross sale proceeds
+        - Fee-exclusive FIFO purchase cost
+        - Proportionately allocated BUY fees
+        - SELL fees (deducted once)
+    """
+
+    sell = db.execute("""
+        SELECT id, price, fees
+        FROM trades
+        WHERE id = ?
+          AND type = 'SELL'
+    """, (sell_trade_id,)).fetchone()
+
+    if not sell:
+        return 0.0
+
+    allocations = db.execute("""
+        SELECT
+            buy_trade_id,
+            quantity,
+            cost_basis
+        FROM sale_allocations
+        WHERE sell_trade_id = ?
+    """, (sell_trade_id,)).fetchall()
+
+    realized_pl = 0.0
+
+    for allocation in allocations:
+        quantity = float(allocation["quantity"])
+
+        realized_pl += (
+            quantity * float(sell["price"])
+            - float(allocation["cost_basis"])
+        )
+
+        realized_pl -= get_allocated_buy_fee(
+            db,
+            allocation["buy_trade_id"],
+            sell_trade_id,
+            quantity
+        )
+
+    realized_pl -= float(sell["fees"] or 0)
+
+    return realized_pl
+
+
+def calculate_portfolio_realized_pl(db, portfolio_id):
+    """
+    Calculate cumulative fee-inclusive realized P/L.
+    """
+
+    sells = db.execute("""
+        SELECT id
+        FROM trades
+        WHERE portfolio_id = ?
+          AND type = 'SELL'
+        ORDER BY trade_date, id
+    """, (portfolio_id,)).fetchall()
+
+    return sum(
+        calculate_sell_realized_pl(db, row["id"])
+        for row in sells
+    )
 
 # ------------------------------------------------------------
 # FIFO engine
@@ -767,14 +942,11 @@ def rebuild_fifo(db, portfolio_id):
         if trade_type == "BUY":
             quantity = float(trade["quantity"])
             price = float(trade["price"])
-            fees = float(trade["fees"] or 0)
 
             lots.append({
                 "buy_trade_id": trade["id"],
                 "quantity": quantity,
-                "unit_cost": (
-                    price + fees / quantity
-                )
+                "unit_cost": price
             })
 
         elif trade_type == "SPLIT":
@@ -907,7 +1079,10 @@ def get_portfolio_metrics(
         portfolio_id
     )).fetchone()
 
-    realized_pl = float(row["realized_pl"])
+    realized_pl = calculate_portfolio_realized_pl(
+        db,
+        portfolio_id
+    )
 
     # --------------------------------------------------------
     # Portfolio income: dividends and interest.
@@ -1608,11 +1783,9 @@ def get_trades(db, portfolio_id):
             allocation_count = allocation["allocation_count"]
             configured_count = allocation["configured_count"]
 
-            # SELL fees are deducted once, not once per
-            # individual FIFO allocation.
-            realized_pl = (
-                float(allocation["proceeds_minus_cost"])
-                - float(item["fees"] or 0)
+            realized_pl = calculate_sell_realized_pl(
+                db,
+                item["id"]
             )
 
             cost_basis = float(
@@ -1701,10 +1874,16 @@ def get_allocations(db, portfolio_id):
         item["realized_pl"] = (
             item["proceeds"]
             - item["cost_basis"]
+            - get_allocated_buy_fee(
+                db,
+                item["buy_trade_id"],
+                item["sell_trade_id"],
+                item["quantity"]
+            )
             - (
-                item["sell_fees"]
+                float(item["sell_fees"] or 0)
                 * item["quantity"]
-                / sell_quantity
+                / float(item["sell_quantity"])
             )
         )
 
@@ -2294,38 +2473,9 @@ def get_equity_curve_data(db, portfolio_id):
     # Realized trading P&L
     # --------------------------------------------------------
 
-    row = db.execute("""
-        SELECT
-            COALESCE(
-                SUM(
-                    sa.quantity * sell.price
-                    - sa.cost_basis
-                ),
-                0
-            )
-            -
-            COALESCE((
-                SELECT SUM(fees)
-                FROM trades
-                WHERE portfolio_id = ?
-                  AND type = 'SELL'
-            ), 0)
-            AS realized_pl
-
-        FROM sale_allocations sa
-
-        JOIN trades sell
-            ON sell.id = sa.sell_trade_id
-
-        WHERE sell.portfolio_id = ?
-
-    """, (
-        portfolio_id,
+    realized_pl = calculate_portfolio_realized_pl(
+        db,
         portfolio_id
-    )).fetchone()
-
-    realized_pl = float(
-        row["realized_pl"]
     )
 
     # --------------------------------------------------------
@@ -3439,7 +3589,8 @@ def get_performance_metrics(db, portfolio_id):
                 "cost_basis": 0.0,
                 "sell_fees": float(row["sell_fees"] or 0),
                 "initial_risk": 0.0,
-                "has_valid_risk": True
+                "has_valid_risk": True,
+                "buy_fees": 0.0,
             }
 
         result = results_by_sell[sell_id]
@@ -3458,6 +3609,13 @@ def get_performance_metrics(db, portfolio_id):
         # Accumulate proceeds and allocated acquisition cost.
         result["proceeds"] += quantity * sell_price
         result["cost_basis"] += cost_basis
+
+        result["buy_fees"] += get_allocated_buy_fee(
+            db,
+            row["buy_trade_id"],
+            sell_id,
+            quantity
+        )
 
         # Initial risk is allocated proportionally to the
         # quantity of each BUY lot consumed by this SELL.
@@ -3481,6 +3639,7 @@ def get_performance_metrics(db, portfolio_id):
         realized_pl = (
             result["proceeds"]
             - result["cost_basis"]
+            - result["buy_fees"]
             - result["sell_fees"]
         )
 
