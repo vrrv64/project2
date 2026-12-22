@@ -3671,7 +3671,21 @@ def get_performance_metrics(db, portfolio_id):
 
         # Initial risk is allocated proportionally to the
         # quantity of each BUY lot consumed by this SELL.
-        risk_per_share = row["initial_risk_per_share"]
+        config = normalized_r_configs.get(
+            row["buy_trade_id"]
+        )
+
+        risk_per_share = (
+            config["initial_risk_per_share"]
+            if (
+                config
+                and config.get(
+                    "risk_configuration_valid",
+                    False
+                )
+            )
+            else None
+        )
 
         if (
             risk_per_share is None
