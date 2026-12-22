@@ -1,16 +1,14 @@
-
 """
-Trade-level R tracking.
+Individual BUY-lot R tracking.
 
-An episode starts with a BUY when no position is open.
-Further BUYs belong to that episode until the position
-quantity reaches zero.
+Each BUY transaction is an independent lot.
 
-The opening BUY transaction ID is the episode ID.
+FIFO SELL allocations determine how much of each BUY lot
+has been sold. Stock splits adjust the quantities and prices
+of the affected lots.
 
-This module does not automatically archive episodes during
-reads or FIFO rebuilds. Archival must be explicitly invoked
-by the transaction-creation integration.
+Historical episode records are retained separately for
+read-only legacy history compatibility.
 """
 
 from collections import defaultdict
@@ -18,371 +16,18 @@ from collections import defaultdict
 EPSILON = 0.000000001
 
 
-def build_trade_episodes(db, portfolio_id):
-    """
-    Reconstruct trade episodes from transaction history.
-
-    Returns a list of episodes, including closed episodes.
-
-    This function is read-only. It does not modify or archive
-    database records.
-
-    SPLIT transactions adjust quantities and cost per share.
-    SELL transactions consume FIFO lots.
-    """
-
-    trades = db.execute("""
-        SELECT *
-        FROM trades
-        WHERE portfolio_id = ?
-        ORDER BY symbol, trade_date, id
-    """, (portfolio_id,)).fetchall()
-
-    episodes = []
-    active_by_symbol = {}
-
-    for trade in trades:
-        symbol = trade["symbol"]
-        trade_type = trade["type"]
-
-        episode = active_by_symbol.get(symbol)
-
-        if trade_type == "BUY":
-
-            quantity = float(trade["quantity"])
-            price = float(trade["price"])
-            fees = float(trade["fees"] or 0)
-
-            if quantity <= EPSILON:
-                continue
-
-            effective_price = price + fees / quantity
-
-            if quantity <= EPSILON:
-                continue
-
-            # A new episode begins only when no position
-            # is currently open.
-            if episode is None:
-
-                episode = {
-                    "episode_id": trade["id"],
-                    "portfolio_id": portfolio_id,
-                    "symbol": symbol,
-                    "opened_date": trade["trade_date"],
-                    "closed_date": None,
-                    "closing_sell_trade_id": None,
-                    "status": "OPEN",
-                    "lots": [],
-                    "buy_trade_ids": [],
-                    "quantity_at_closure": 0.0,
-                    "quantity_acquired": 0.0,
-                    "total_cost": 0.0,
-                    # Original quantity of the first BUY, unchanged by splits.
-                    "original_opening_quantity": quantity,
-
-                    # Opening quantity adjusted for stock splits.
-                    "opening_quantity": quantity,
-                    "split_multiplier": 1.0,
-                }
-
-                episodes.append(episode)
-                active_by_symbol[symbol] = episode
-
-            episode["lots"].append({
-                "buy_trade_id": trade["id"],
-                "quantity": quantity,
-                "unit_cost": effective_price,
-            })
-
-            episode["buy_trade_ids"].append(trade["id"])
-
-            episode["quantity_acquired"] += quantity
-            episode["total_cost"] += (
-                quantity * price + fees
-            )
-        elif trade_type == "SPLIT":
-
-            if episode is None:
-                continue
-
-            numerator = float(trade["split_numerator"])
-            denominator = float(trade["split_denominator"])
-
-            multiplier = numerator / denominator
-
-            for lot in episode["lots"]:
-                lot["quantity"] *= multiplier
-                lot["unit_cost"] /= multiplier
-
-            episode["quantity_acquired"] *= multiplier
-            episode["opening_quantity"] *= multiplier
-            episode["split_multiplier"] *= multiplier
-
-        elif trade_type == "SELL":
-
-            if episode is None:
-                continue
-
-            remaining = float(trade["quantity"])
-
-            while remaining > EPSILON:
-
-                while (
-                    episode["lots"]
-                    and episode["lots"][0]["quantity"] <= EPSILON
-                ):
-                    episode["lots"].pop(0)
-
-                if not episode["lots"]:
-                    raise ValueError(
-                        "FIFO episode reconstruction failed "
-                        "for SELL transaction #{}".format(
-                            trade["id"]
-                        )
-                    )
-
-                lot = episode["lots"][0]
-
-                consumed = min(
-                    remaining,
-                    lot["quantity"]
-                )
-
-                lot["quantity"] -= consumed
-                remaining -= consumed
-
-            open_quantity = sum(
-                lot["quantity"]
-                for lot in episode["lots"]
-            )
-
-            if open_quantity <= EPSILON:
-
-                episode["status"] = "CLOSED"
-                episode["closed_date"] = trade["trade_date"]
-
-                episode["closing_sell_trade_id"] = trade["id"]
-
-                episode["quantity_at_closure"] = (
-                    episode["quantity_acquired"]
-                )
-
-                episode["lots"] = []
-
-                del active_by_symbol[symbol]
-
-    # Calculate actual weighted-average entry price.
-    for episode in episodes:
-
-        acquired = episode["quantity_acquired"]
-
-        episode["average_entry_price"] = (
-            episode["total_cost"] / acquired
-            if acquired > EPSILON
-            else None
-        )
-
-        episode["open_quantity"] = sum(
-            lot["quantity"]
-            for lot in episode["lots"]
-        )
-
-        # Internal working data is not required by API clients.
-        episode.pop("lots", None)
-
-    return episodes
-
-
-def calculate_initial_risk(
-    entry_price,
-    initial_stop,
-    opening_quantity,
-    total_quantity,
-    split_multiplier=1.0
-):
-    entry_price = float(entry_price)
-    initial_stop = float(initial_stop)
-    opening_quantity = float(opening_quantity)
-    total_quantity = float(total_quantity)
-    split_multiplier = float(split_multiplier)
-
-    if entry_price <= 0 or initial_stop <= 0:
-        raise ValueError("Prices must be positive.")
-
-    if initial_stop >= entry_price:
-        raise ValueError("Initial stop must be below entry price.")
-
-    if (
-        opening_quantity <= 0
-        or total_quantity <= 0
-        or split_multiplier <= 0
-    ):
-        raise ValueError("Invalid episode quantities.")
-
-    risk_per_share = entry_price - initial_stop
-
-    adjusted_risk_per_share = (
-        risk_per_share / split_multiplier
-    )
-
-    return {
-        "initial_risk_per_share": risk_per_share,
-
-        "opening_risk_amount": (
-            risk_per_share * opening_quantity
-        ),
-
-        "total_initial_risk_amount": (
-            adjusted_risk_per_share * total_quantity
-        ),
-    }
-
-
-def archive_closed_episode(db, episode, config):
-    """
-    Archive one fully closed episode.
-
-    Must be called inside the transaction that creates
-    the closing SELL.
-    """
-
-    if episode["status"] != "CLOSED":
-        raise ValueError("Cannot archive an open episode.")
-
-    episode_id = int(episode["episode_id"])
-
-    if not episode.get("closing_sell_trade_id"):
-        raise ValueError("Closing SELL transaction is missing.")
-
-    if not config:
-        return False
-
-    existing = db.execute("""
-        SELECT episode_id
-        FROM trade_r_history
-        WHERE episode_id = ?
-    """, (episode_id,)).fetchone()
-
-    if existing:
-        return False
-
-    entry_price = float(config["entry_price"])
-    initial_stop = float(config["initial_stop"])
-
-    risk_per_share = entry_price - initial_stop
-
-    if risk_per_share <= 0:
-        raise ValueError("Invalid initial risk baseline.")
-
-    original_opening_quantity = float(
-        episode.get("original_opening_quantity", 0)
-    )
-
-    split_multiplier = float(
-        episode.get("split_multiplier", 1.0)
-    )
-
-    total_quantity = float(
-        episode["quantity_at_closure"]
-    )
-
-    if (
-        original_opening_quantity <= 0
-        or total_quantity <= 0
-        or split_multiplier <= 0
-    ):
-        raise ValueError("Invalid episode quantity.")
-
-    # Opening risk is based on the original opening BUY.
-    opening_risk_amount = (
-        risk_per_share * original_opening_quantity
-    )
-
-    # Convert the original per-share risk to the
-    # share basis applicable at closure.
-    adjusted_risk_per_share = (
-        risk_per_share / split_multiplier
-    )
-
-    total_risk_amount = (
-        adjusted_risk_per_share * total_quantity
-    )
-
-    persist_episode_metadata(db, episode)
-
-    db.execute("""
-        INSERT INTO trade_r_history (
-            episode_id,
-            portfolio_id,
-            symbol,
-            opening_buy_trade_id,
-            closing_sell_trade_id,
-            opened_date,
-            closed_date,
-            entry_price,
-            average_entry_price,
-            initial_stop,
-            initial_risk_per_share,
-            opening_risk_amount,
-            total_initial_risk_amount,
-            quantity_at_closure
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        episode_id,
-        episode["portfolio_id"],
-        episode["symbol"],
-        episode_id,
-        episode["closing_sell_trade_id"],
-        episode["opened_date"],
-        episode["closed_date"],
-        entry_price,
-        episode.get("average_entry_price"),
-        initial_stop,
-        risk_per_share,
-        opening_risk_amount,
-        total_risk_amount,
-        total_quantity,
-    ))
-
-    db.execute("""
-        UPDATE trade_r_episodes
-        SET
-            status = 'CLOSED',
-            closed_date = ?,
-            closing_sell_trade_id = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE episode_id = ?
-    """, (
-        episode["closed_date"],
-        episode["closing_sell_trade_id"],
-        episode_id,
-    ))
-
-    db.execute("""
-        DELETE FROM trade_r_configs
-        WHERE episode_id = ?
-    """, (episode_id,))
-
-    # Remove the obsolete symbol-level configuration.
-    # A reopened position must receive its own configuration.
-    db.execute("""
-        DELETE FROM holding_r_levels
-        WHERE portfolio_id = ?
-          AND symbol = ?
-    """, (
-        episode["portfolio_id"],
-        episode["symbol"]
-    ))
-
-    return True
-
 def get_trade_r_history(db, portfolio_id):
+    """
+    Read-only access to legacy episode history.
+
+    This function does not create, update or synchronize
+    episodes. It is retained temporarily for compatibility
+    with previously archived historical records.
+    """
+
     rows = db.execute("""
         SELECT
             h.*,
-
             COALESCE((
                 SELECT SUM(
                     sa.quantity * s.price
@@ -399,11 +44,8 @@ def get_trade_r_history(db, portfolio_id):
                     ON s.id = sa.sell_trade_id
                 WHERE eb.episode_id = h.episode_id
             ), 0) AS realized_pl
-
         FROM trade_r_history h
-
         WHERE h.portfolio_id = ?
-
         ORDER BY h.closed_date DESC, h.episode_id DESC
     """, (portfolio_id,)).fetchall()
 
@@ -424,230 +66,6 @@ def get_trade_r_history(db, portfolio_id):
         result.append(item)
 
     return result
-
-def adjust_episode_stop_for_split(db, episode_id, multiplier):
-    db.execute("""
-        UPDATE trade_r_configs
-        SET
-            current_stop = current_stop / ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE episode_id = ?
-    """, (multiplier, episode_id))
-
-def persist_episode_metadata(db, episode):
-    """
-    Persist episode identity and its constituent BUY lots.
-
-    Does not archive or overwrite historical R records.
-    """
-
-    db.execute("""
-        INSERT INTO trade_r_episodes (
-            episode_id,
-            portfolio_id,
-            symbol,
-            opened_date,
-            closed_date,
-            closing_sell_trade_id,
-            status
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-
-        ON CONFLICT(episode_id)
-        DO UPDATE SET
-            closed_date = excluded.closed_date,
-            closing_sell_trade_id = excluded.closing_sell_trade_id,
-            status = excluded.status,
-            updated_at = CURRENT_TIMESTAMP
-
-        WHERE NOT EXISTS (
-            SELECT 1
-            FROM trade_r_history
-            WHERE episode_id = excluded.episode_id
-        )
-    """, (
-        episode["episode_id"],
-        episode["portfolio_id"],
-        episode["symbol"],
-        episode["opened_date"],
-        episode["closed_date"],
-        episode["closing_sell_trade_id"],
-        episode["status"],
-    ))
-
-    for buy_id in episode["buy_trade_ids"]:
-        db.execute("""
-            INSERT OR IGNORE INTO trade_r_episode_buys (
-                buy_trade_id,
-                episode_id
-            )
-            VALUES (?, ?)
-        """, (
-            buy_id,
-            episode["episode_id"],
-        ))
-
-
-def get_active_episode(db, portfolio_id, symbol):
-    episodes = build_trade_episodes(db, portfolio_id)
-
-    for episode in reversed(episodes):
-        if (
-            episode["symbol"] == symbol
-            and episode["status"] == "OPEN"
-        ):
-            return episode
-
-    return None
-
-
-def get_episode_config(db, episode_id):
-    row = db.execute("""
-        SELECT *
-        FROM trade_r_configs
-        WHERE episode_id = ?
-    """, (episode_id,)).fetchone()
-
-    return dict(row) if row else None
-
-
-def save_episode_config(
-    db,
-    episode,
-    entry_price,
-    initial_stop,
-    current_stop=None
-):
-    entry_price = float(entry_price)
-    initial_stop = float(initial_stop)
-
-    if entry_price <= 0 or initial_stop <= 0:
-        raise ValueError("Prices must be positive.")
-
-    if initial_stop >= entry_price:
-        raise ValueError("Initial stop must be below entry price.")
-
-    if current_stop is None:
-        current_stop = initial_stop
-
-    current_stop = float(current_stop)
-
-    if current_stop <= 0:
-        raise ValueError("Current stop must be positive.")
-
-    risk = calculate_initial_risk(
-        entry_price,
-        initial_stop,
-        episode["original_opening_quantity"],
-        episode["quantity_acquired"],
-        episode.get("split_multiplier", 1.0)
-    )
-
-    db.execute("""
-        INSERT INTO trade_r_configs (
-            episode_id,
-            entry_price,
-            initial_stop,
-            current_stop,
-            initial_risk_per_share,
-            opening_risk_amount,
-            total_initial_risk_amount,
-            average_entry_price
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-
-        ON CONFLICT(episode_id)
-        DO UPDATE SET
-            entry_price = excluded.entry_price,
-            initial_stop = excluded.initial_stop,
-            current_stop = excluded.current_stop,
-            initial_risk_per_share = excluded.initial_risk_per_share,
-            opening_risk_amount = excluded.opening_risk_amount,
-            total_initial_risk_amount = excluded.total_initial_risk_amount,
-            average_entry_price = excluded.average_entry_price,
-            updated_at = CURRENT_TIMESTAMP
-    """, (
-        episode["episode_id"],
-        entry_price,
-        initial_stop,
-        current_stop,
-        risk["initial_risk_per_share"],
-        risk["opening_risk_amount"],
-        risk["total_initial_risk_amount"],
-        episode["average_entry_price"],
-    ))
-
-
-def migrate_legacy_episode_config(db, episode):
-    """
-    Migrate an existing symbol-level configuration into
-    the new episode-level configuration.
-
-    Never overwrites an existing episode configuration.
-    """
-
-    if get_episode_config(db, episode["episode_id"]):
-        return
-
-    legacy = db.execute("""
-        SELECT buy_point, initial_stop, current_stop
-        FROM holding_r_levels
-        WHERE portfolio_id = ?
-          AND symbol = ?
-    """, (
-        episode["portfolio_id"],
-        episode["symbol"],
-    )).fetchone()
-
-    if not legacy or legacy["initial_stop"] is None:
-        return
-
-    persist_episode_metadata(db, episode)
-
-    save_episode_config(
-        db,
-        episode,
-        legacy["buy_point"],
-        legacy["initial_stop"],
-        legacy["current_stop"]
-    )
-
-
-def refresh_episode_config(db, episode):
-    config = get_episode_config(
-        db,
-        episode["episode_id"]
-    )
-
-    if not config:
-        return
-
-    risk = calculate_initial_risk(
-        config["entry_price"],
-        config["initial_stop"],
-        episode["original_opening_quantity"],
-        episode["quantity_acquired"],
-        episode.get("split_multiplier", 1.0)
-    )
-
-    db.execute("""
-        UPDATE trade_r_configs
-        SET
-            initial_risk_per_share = ?,
-            opening_risk_amount = ?,
-            total_initial_risk_amount = ?,
-            average_entry_price = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE episode_id = ?
-    """, (
-        risk["initial_risk_per_share"],
-        risk["opening_risk_amount"],
-        risk["total_initial_risk_amount"],
-        episode["average_entry_price"],
-        episode["episode_id"],
-    ))
-
-
 
 def build_trade_lots(db, portfolio_id, symbol=None):
     """
@@ -673,16 +91,6 @@ def build_trade_lots(db, portfolio_id, symbol=None):
         """ + symbol_filter + """
         ORDER BY symbol, trade_date, id
     """, params).fetchall()
-
-    episode_rows = db.execute("""
-        SELECT buy_trade_id, episode_id
-        FROM trade_r_episode_buys
-    """).fetchall()
-
-    episode_by_buy = {
-        row["buy_trade_id"]: row["episode_id"]
-        for row in episode_rows
-    }
 
     allocation_rows = db.execute("""
         SELECT
@@ -733,7 +141,6 @@ def build_trade_lots(db, portfolio_id, symbol=None):
 
             lot = {
                 "buy_trade_id": trade["id"],
-                "episode_id": episode_by_buy.get(trade["id"]),
                 "portfolio_id": portfolio_id,
                 "symbol": symbol,
                 "trade_date": trade["trade_date"],
@@ -1161,7 +568,6 @@ def save_trade_lot_config(
     db.execute("""
         INSERT INTO trade_r_lot_configs (
             buy_trade_id,
-            episode_id,
             entry_price,
             initial_stop,
             current_stop,
@@ -1169,17 +575,7 @@ def save_trade_lot_config(
             opening_risk_amount,
             total_initial_risk_amount
         )
-        SELECT
-            ?,
-            episode_id,
-            ?,
-            ?,
-            ?,
-            ?,
-            ?,
-            ?
-        FROM trade_r_episode_buys
-        WHERE buy_trade_id = ?
+        VALUES (?, ?, ?, ?, ?, ?, ?)
     """, (
         buy_trade_id,
         entry_price,
@@ -1187,16 +583,8 @@ def save_trade_lot_config(
         current_stop,
         risk_per_share,
         risk_amount,
-        risk_amount,
-        buy_trade_id
+        risk_amount
     ))
-
-    if db.execute(
-        "SELECT changes()"
-    ).fetchone()[0] != 1:
-        raise ValueError(
-            "BUY transaction is not associated with an episode."
-        )
 
     return get_trade_lot_config(
         db,
