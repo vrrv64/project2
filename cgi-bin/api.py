@@ -883,6 +883,23 @@ def calculate_portfolio_realized_pl(db, portfolio_id):
         for row in sells
     )
 
+def get_normalized_trade_r_configs(db, portfolio_id):
+    """
+    Return fee-exclusive R configurations for every BUY lot.
+
+    Uses the same normalization logic as the R tracker.
+    """
+
+    lots = trade_r.get_trade_lot_performance(
+        db,
+        portfolio_id
+    )
+
+    return {
+        lot["buy_trade_id"]: lot["config"]
+        for lot in lots
+    }
+
 # ------------------------------------------------------------
 # FIFO engine
 # ------------------------------------------------------------
@@ -1723,6 +1740,11 @@ def get_trades(db, portfolio_id):
 
     trades = []
 
+    normalized_r_configs = get_normalized_trade_r_configs(
+        db,
+        portfolio_id
+    )
+
     for row in rows:
         item = dict(row)
         item["currency"] = portfolio["currency"]
@@ -1753,15 +1775,7 @@ def get_trades(db, portfolio_id):
                     COALESCE(
                         SUM(sa.cost_basis),
                         0
-                    ) AS allocated_cost_basis,
-
-                    COALESCE(
-                        SUM(
-                            sa.quantity *
-                            cfg.initial_risk_per_share
-                        ),
-                        0
-                    ) AS initial_risk
+                    ) AS allocated_cost_basis
 
                 FROM trades s
 
@@ -1781,7 +1795,43 @@ def get_trades(db, portfolio_id):
             )).fetchone()
 
             allocation_count = allocation["allocation_count"]
-            configured_count = allocation["configured_count"]
+
+            risk_rows = db.execute("""
+                SELECT buy_trade_id, quantity
+                FROM sale_allocations
+                WHERE sell_trade_id = ?
+            """, (item["id"],)).fetchall()
+
+            initial_risk = 0.0
+            has_valid_risk = bool(risk_rows)
+
+            for risk_row in risk_rows:
+                config = normalized_r_configs.get(
+                    risk_row["buy_trade_id"]
+                )
+
+                if (
+                    not config
+                    or not config.get(
+                        "risk_configuration_valid",
+                        False
+                    )
+                ):
+                    has_valid_risk = False
+                    break
+
+                risk_per_share = float(
+                    config["initial_risk_per_share"]
+                )
+
+                if risk_per_share <= EPSILON:
+                    has_valid_risk = False
+                    break
+
+                initial_risk += (
+                    float(risk_row["quantity"])
+                    * risk_per_share
+                )
 
             realized_pl = calculate_sell_realized_pl(
                 db,
@@ -1801,18 +1851,15 @@ def get_trades(db, portfolio_id):
 
             # R is valid only if every allocated BUY lot
             # has an R configuration.
+
             if (
                 allocation_count > 0
-                and configured_count == allocation_count
+                and has_valid_risk
+                and initial_risk > EPSILON
             ):
-                initial_risk = float(
-                    allocation["initial_risk"]
+                item["realized_r"] = (
+                    realized_pl / initial_risk
                 )
-
-                if initial_risk > EPSILON:
-                    item["realized_r"] = (
-                        realized_pl / initial_risk
-                    )
 
         trades.append(item)
 
@@ -3536,6 +3583,11 @@ def get_trade_r_history_api(db, data):
 
 def get_performance_metrics(db, portfolio_id):
     get_portfolio(db, portfolio_id)
+
+    normalized_r_configs = get_normalized_trade_r_configs(
+        db,
+        portfolio_id
+    )
 
     # --------------------------------------------------------
     # Fetch every SELL transaction and its FIFO allocations.
