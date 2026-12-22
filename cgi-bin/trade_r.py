@@ -135,9 +135,7 @@ def build_trade_lots(db, portfolio_id, symbol=None):
             if quantity <= EPSILON:
                 continue
 
-            effective_entry_price = (
-                price + buy_fees / quantity
-            )
+            effective_entry_price = price
 
             lot = {
                 "buy_trade_id": trade["id"],
@@ -255,7 +253,25 @@ def build_trade_lots(db, portfolio_id, symbol=None):
 
                 cost_basis = float(allocation["cost_basis"])
 
-                realized_pl = proceeds - cost_basis
+                # Allocate BUY fees proportionately.
+                # consumed is expressed in the share quantity
+                # applicable on this SELL date. Convert it
+                # back to original BUY quantity before allocation.
+                original_quantity_sold = (
+                    consumed / lot["split_multiplier"]
+                )
+
+                allocated_buy_fees = (
+                    float(lot["buy_fees"])
+                    * original_quantity_sold
+                    / float(lot["original_quantity"])
+                )
+
+                realized_pl = (
+                    proceeds
+                    - cost_basis
+                    - allocated_buy_fees
+                )
 
                 lot["sold_quantity"] += (
                     consumed / lot["split_multiplier"]
@@ -275,6 +291,7 @@ def build_trade_lots(db, portfolio_id, symbol=None):
                     "proceeds": proceeds,
                     "cost_basis": cost_basis,
                     "gross_proceeds": gross_proceeds,
+                    "buy_fees": allocated_buy_fees,
                     "sell_fees": allocated_sell_fees,
                     "realized_pl": realized_pl
                 })
@@ -305,6 +322,11 @@ def get_trade_lot_performance(
         config = get_trade_lot_config(
             db,
             lot["buy_trade_id"]
+        )
+
+        config = normalize_trade_lot_config(
+            config,
+            lot
         )
 
         remaining = float(lot["remaining_quantity"])
@@ -382,6 +404,44 @@ def get_trade_lot_config(db, buy_trade_id):
 
     return dict(row) if row else None
 
+def normalize_trade_lot_config(config, lot):
+    """
+    Return an R configuration using fee-exclusive entry
+    and risk calculations.
+
+    Existing stop prices are preserved.
+    """
+
+    if not config:
+        return None
+
+    config = dict(config)
+
+    entry_price = float(lot["entry_price"])
+    opening_quantity = float(lot["opening_quantity"])
+    initial_stop = float(config["initial_stop"])
+
+    risk_per_share = entry_price - initial_stop
+
+    # A configuration whose stop is at or above entry
+    # is no longer a valid long-position risk baseline.
+    if risk_per_share <= EPSILON:
+        config["entry_price"] = entry_price
+        config["initial_risk_per_share"] = 0.0
+        config["opening_risk_amount"] = 0.0
+        config["total_initial_risk_amount"] = 0.0
+        config["risk_configuration_valid"] = False
+        return config
+
+    risk_amount = risk_per_share * opening_quantity
+
+    config["entry_price"] = entry_price
+    config["initial_risk_per_share"] = risk_per_share
+    config["opening_risk_amount"] = risk_amount
+    config["total_initial_risk_amount"] = risk_amount
+    config["risk_configuration_valid"] = True
+
+    return config
 
 def archive_closed_trade_lot_r_progress(
     db,
@@ -474,10 +534,7 @@ def get_trade_lot_configs(db, portfolio_id, symbol=None):
             t.symbol,
             t.trade_date,
             t.quantity AS original_quantity,
-            (
-                t.price
-                + COALESCE(t.fees, 0) / NULLIF(t.quantity, 0)
-            ) AS original_entry_price
+            t.price AS original_entry_price
         FROM trade_r_lot_configs c
         JOIN trades t
             ON t.id = c.buy_trade_id
