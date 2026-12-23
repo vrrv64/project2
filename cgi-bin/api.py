@@ -9,7 +9,7 @@ import json
 import sqlite3
 import urllib.parse
 import urllib.request
-from datetime import date
+from datetime import date, timedelta
 from urllib.parse import parse_qs
 
 import trade_r
@@ -214,6 +214,7 @@ def init_db(db):
             equity REAL NOT NULL,
             equity_peak REAL NOT NULL,
             drawdown_percent REAL NOT NULL,
+            cash_balance REAL NOT NULL DEFAULT 0,
 
             UNIQUE(portfolio_id, recorded_date),
 
@@ -305,6 +306,12 @@ def init_db(db):
         db.execute("""
             ALTER TABLE portfolio_equity_history
             ADD COLUMN units REAL
+        """)
+
+    if "cash_balance" not in history_columns:
+        db.execute("""
+            ALTER TABLE portfolio_equity_history
+            ADD COLUMN cash_balance REAL NOT NULL DEFAULT 0
         """)
 
     db.commit()
@@ -882,6 +889,535 @@ def calculate_portfolio_realized_pl(db, portfolio_id):
         calculate_sell_realized_pl(db, row["id"])
         for row in sells
     )
+
+
+# ------------------------------------------------------------
+# Chronological portfolio performance engine
+# ------------------------------------------------------------
+
+def collect_portfolio_events(db, portfolio_id):
+    """
+    Collect all portfolio events in deterministic processing order.
+
+    Same-day ordering:
+        1. BUY / SELL / SPLIT
+        2. DIVIDEND / INTEREST
+        3. DEPOSIT / WITHDRAWAL
+
+    Within each category, ascending transaction ID.
+    """
+
+    events = []
+
+    # --------------------------------------------------------
+    # Stock trades
+    # --------------------------------------------------------
+
+    rows = db.execute("""
+        SELECT
+            id,
+            trade_date,
+            type,
+            quantity,
+            price,
+            fees
+        FROM trades
+        WHERE portfolio_id = ?
+        ORDER BY trade_date, id
+    """, (portfolio_id,)).fetchall()
+
+    for row in rows:
+        events.append({
+            "date": row["trade_date"],
+            "priority": 1,
+            "id": row["id"],
+            "source": "TRADE",
+            "type": row["type"],
+            "quantity": float(row["quantity"] or 0),
+            "price": float(row["price"] or 0),
+            "fees": float(row["fees"] or 0)
+        })
+
+    # --------------------------------------------------------
+    # Dividends and interest
+    # --------------------------------------------------------
+
+    rows = db.execute("""
+        SELECT
+            id,
+            transaction_date,
+            type,
+            amount
+        FROM portfolio_income
+        WHERE portfolio_id = ?
+        ORDER BY transaction_date, id
+    """, (portfolio_id,)).fetchall()
+
+    for row in rows:
+        events.append({
+            "date": row["transaction_date"],
+            "priority": 2,
+            "id": row["id"],
+            "source": "INCOME",
+            "type": row["type"],
+            "amount": float(row["amount"])
+        })
+
+    # --------------------------------------------------------
+    # Capital transactions
+    # --------------------------------------------------------
+
+    rows = db.execute("""
+        SELECT
+            id,
+            transaction_date,
+            type,
+            amount
+        FROM capital_transactions
+        WHERE portfolio_id = ?
+        ORDER BY transaction_date, id
+    """, (portfolio_id,)).fetchall()
+
+    for row in rows:
+        events.append({
+            "date": row["transaction_date"],
+            "priority": 3,
+            "id": row["id"],
+            "source": "CAPITAL",
+            "type": row["type"],
+            "amount": float(row["amount"])
+        })
+
+    # --------------------------------------------------------
+    # Deterministic chronological ordering
+    # --------------------------------------------------------
+
+    events.sort(
+        key=lambda event: (
+            event["date"],
+            event["priority"],
+            event["id"]
+        )
+    )
+
+    return events
+
+
+def rebuild_portfolio_performance(
+    db,
+    portfolio_id
+):
+    """
+    Completely reconstruct realized portfolio performance.
+
+    Rebuilds:
+        - Realized equity
+        - Cash balance
+        - NAV
+        - Peak NAV
+        - Equity peak
+        - Drawdown
+        - Outstanding NAV units
+
+    Initial capital is treated as the opening balance one
+    calendar day before the earliest transaction.
+
+    This function DOES NOT commit the database transaction.
+    The caller is responsible for committing or rolling back.
+
+    FIFO allocations must already have been rebuilt before
+    calling this function.
+    """
+
+    portfolio = get_portfolio(
+        db,
+        portfolio_id
+    )
+
+    initial_capital = portfolio["initial_capital"]
+
+    if initial_capital is None:
+        raise ValueError(
+            "Initial capital must be configured before "
+            "rebuilding portfolio performance."
+        )
+
+    initial_capital = float(initial_capital)
+
+    if not math.isfinite(initial_capital) or initial_capital <= 0:
+        raise ValueError(
+            "Initial capital must be greater than zero."
+        )
+
+    # --------------------------------------------------------
+    # Collect chronological events
+    # --------------------------------------------------------
+
+    events = collect_portfolio_events(
+        db,
+        portfolio_id
+    )
+
+    # --------------------------------------------------------
+    # Opening baseline
+    # --------------------------------------------------------
+
+    equity = initial_capital
+    cash_balance = initial_capital
+
+    nav = 100.0
+    peak_nav = 100.0
+
+    units = initial_capital / 100.0
+
+    equity_peak = initial_capital
+
+    baseline_date = None
+
+    if events:
+        earliest_date = date.fromisoformat(
+            events[0]["date"]
+        )
+
+        baseline_date = (
+            earliest_date - timedelta(days=1)
+        ).isoformat()
+
+    # --------------------------------------------------------
+    # Clear previous calculated history.
+    #
+    # This is safe because the caller must execute this
+    # function inside the same transaction as the mutation.
+    # --------------------------------------------------------
+
+    db.execute("""
+        DELETE FROM portfolio_equity_history
+        WHERE portfolio_id = ?
+    """, (portfolio_id,))
+
+    # --------------------------------------------------------
+    # Opening history snapshot
+    # --------------------------------------------------------
+
+    if baseline_date is not None:
+
+        db.execute("""
+            INSERT INTO portfolio_equity_history (
+                portfolio_id,
+                recorded_date,
+                equity,
+                equity_peak,
+                drawdown_percent,
+                nav,
+                peak_nav,
+                units,
+                cash_balance
+            )
+            VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
+        """, (
+            portfolio_id,
+            baseline_date,
+            equity,
+            equity_peak,
+            nav,
+            peak_nav,
+            units,
+            cash_balance
+        ))
+
+    # --------------------------------------------------------
+    # Process events one by one.
+    #
+    # Store one final snapshot per transaction date.
+    # --------------------------------------------------------
+
+    current_date = None
+
+    def save_daily_snapshot(recorded_date):
+
+        nonlocal equity_peak
+        nonlocal peak_nav
+
+        if equity <= EPSILON:
+            raise ValueError(
+                "Realized equity must remain positive "
+                "to maintain valid NAV."
+            )
+
+        if cash_balance < -EPSILON:
+            raise ValueError(
+                "Transaction would result in negative "
+                "cash balance on {}.".format(recorded_date)
+            )
+
+        nav_value = equity / units
+
+        if not math.isfinite(nav_value) or nav_value <= 0:
+            raise ValueError(
+                "Invalid NAV on {}.".format(recorded_date)
+            )
+
+        equity_peak = max(
+            equity_peak,
+            equity
+        )
+
+        peak_nav = max(
+            peak_nav,
+            nav_value
+        )
+
+        drawdown_percent = (
+            (nav_value / peak_nav - 1.0) * 100.0
+        )
+
+        db.execute("""
+            INSERT INTO portfolio_equity_history (
+                portfolio_id,
+                recorded_date,
+                equity,
+                equity_peak,
+                drawdown_percent,
+                nav,
+                peak_nav,
+                units,
+                cash_balance
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            portfolio_id,
+            recorded_date,
+            equity,
+            equity_peak,
+            drawdown_percent,
+            nav_value,
+            peak_nav,
+            units,
+            max(0.0, cash_balance)
+        ))
+
+    for event in events:
+
+        event_date = event["date"]
+
+        # Save the completed previous day before
+        # processing the next day's events.
+
+        if (
+            current_date is not None
+            and event_date != current_date
+        ):
+            save_daily_snapshot(current_date)
+
+        current_date = event_date
+
+        # ----------------------------------------------------
+        # STOCK TRADES
+        # ----------------------------------------------------
+
+        if event["source"] == "TRADE":
+
+            trade_type = event["type"]
+
+            quantity = event["quantity"]
+            price = event["price"]
+            fees = event["fees"]
+
+            if trade_type == "BUY":
+
+                cash_balance -= (
+                    quantity * price + fees
+                )
+
+            elif trade_type == "SELL":
+
+                # Actual net cash proceeds.
+                cash_balance += (
+                    quantity * price - fees
+                )
+
+                # Realized P&L from authoritative FIFO
+                # allocations, including allocated BUY fees.
+                realized_pl = calculate_sell_realized_pl(
+                    db,
+                    event["id"]
+                )
+
+                equity += realized_pl
+
+            elif trade_type == "SPLIT":
+
+                # No cash or realized equity impact.
+                pass
+
+        # ----------------------------------------------------
+        # DIVIDENDS AND INTEREST
+        # ----------------------------------------------------
+
+        elif event["source"] == "INCOME":
+
+            amount = event["amount"]
+
+            cash_balance += amount
+            equity += amount
+
+        # ----------------------------------------------------
+        # DEPOSITS AND WITHDRAWALS
+        # ----------------------------------------------------
+
+        elif event["source"] == "CAPITAL":
+
+            amount = event["amount"]
+
+            if equity <= EPSILON or units <= EPSILON:
+                raise ValueError(
+                    "Cannot process a capital transaction "
+                    "when portfolio equity or NAV units "
+                    "are exhausted."
+                )
+
+            # NAV immediately before the capital flow.
+            nav_before = equity / units
+
+            units_delta = amount / nav_before
+
+            if event["type"] == "DEPOSIT":
+
+                cash_balance += amount
+                equity += amount
+                units += units_delta
+
+            elif event["type"] == "WITHDRAWAL":
+
+                cash_balance -= amount
+                equity -= amount
+                units -= units_delta
+
+                if cash_balance < -EPSILON:
+                    raise ValueError(
+                        "Withdrawal transaction #{} on {} "
+                        "exceeds available cash.".format(
+                            event["id"],
+                            event_date
+                        )
+                    )
+
+                if units <= EPSILON:
+                    raise ValueError(
+                        "Withdrawal transaction #{} would "
+                        "redeem all portfolio NAV units."
+                        .format(event["id"])
+                    )
+
+            # Update historical NAV and units associated
+            # with this capital transaction.
+            #
+            # units stores the absolute number of units
+            # issued or redeemed, as in the existing schema.
+
+            db.execute("""
+                UPDATE capital_transactions
+                SET
+                    nav = ?,
+                    units = ?
+                WHERE id = ?
+                  AND portfolio_id = ?
+            """, (
+                nav_before,
+                units_delta,
+                event["id"],
+                portfolio_id
+            ))
+
+        # ----------------------------------------------------
+        # Validate after every individual event.
+        # ----------------------------------------------------
+
+        if cash_balance < -EPSILON:
+
+            raise ValueError(
+                "Transaction #{} on {} would result in "
+                "negative cash balance.".format(
+                    event["id"],
+                    event_date
+                )
+            )
+
+        if equity <= EPSILON:
+
+            raise ValueError(
+                "Transaction #{} on {} would result in "
+                "non-positive realized equity.".format(
+                    event["id"],
+                    event_date
+                )
+            )
+
+        if units <= EPSILON:
+
+            raise ValueError(
+                "Transaction #{} on {} would result in "
+                "invalid NAV units.".format(
+                    event["id"],
+                    event_date
+                )
+            )
+
+        # Prevent tiny floating-point negative balances.
+        if abs(cash_balance) <= EPSILON:
+            cash_balance = 0.0
+
+    # --------------------------------------------------------
+    # Save final transaction date
+    # --------------------------------------------------------
+
+    if current_date is not None:
+        save_daily_snapshot(current_date)
+
+    # --------------------------------------------------------
+    # Update current NAV state.
+    #
+    # Retained temporarily for backward compatibility.
+    # --------------------------------------------------------
+
+    db.execute("""
+        INSERT INTO portfolio_nav_state (
+            portfolio_id,
+            units,
+            peak_nav,
+            baseline_equity,
+            updated_at
+        )
+        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+
+        ON CONFLICT(portfolio_id)
+        DO UPDATE SET
+            units = excluded.units,
+            peak_nav = excluded.peak_nav,
+            baseline_equity = excluded.baseline_equity,
+            updated_at = CURRENT_TIMESTAMP
+    """, (
+        portfolio_id,
+        units,
+        peak_nav,
+        initial_capital
+    ))
+
+    return {
+        "portfolio_id": portfolio_id,
+        "initial_capital": initial_capital,
+        "baseline_date": baseline_date,
+        "equity": equity,
+        "cash_balance": max(0.0, cash_balance),
+        "nav": equity / units,
+        "peak_nav": peak_nav,
+        "equity_peak": equity_peak,
+        "drawdown_percent": (
+            (equity / units / peak_nav - 1.0) * 100.0
+        ),
+        "units": units,
+        "event_count": len(events)
+    }
 
 def get_normalized_trade_r_configs(db, portfolio_id):
     """
