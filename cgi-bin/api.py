@@ -1573,23 +1573,23 @@ def rebuild_fifo(db, portfolio_id):
     # If we reach this point the entire portfolio is valid.
     return lots_by_symbol
 
+
 def get_portfolio_metrics(
     db,
     portfolio_id,
     valuation=None
 ):
     """
-    Portfolio performance based exclusively on realized P&L.
+    Return portfolio metrics.
 
-    Equity:
-        Initial capital
-        + Net capital contributions
-        + Cumulative realized P&L
+    Performance history is maintained exclusively by
+    rebuild_portfolio_performance().
 
-    Market value and unrealized P&L do not affect NAV.
+    This function is read-only with respect to performance
+    history and NAV state.
 
-    Available cash is calculated separately and is used
-    for withdrawal validation.
+    Unrealized P&L and market valuation do not affect
+    realized performance.
     """
 
     portfolio = get_portfolio(
@@ -1600,37 +1600,8 @@ def get_portfolio_metrics(
     capital = portfolio["initial_capital"]
 
     # --------------------------------------------------------
-    # Realized P&L using existing FIFO allocations.
-    #
-    # BUY fees are already included in FIFO cost_basis.
-    # SELL fees are deducted separately.
+    # Realized trading P&L from authoritative FIFO allocations.
     # --------------------------------------------------------
-
-    row = db.execute("""
-        SELECT
-            COALESCE(
-                SUM(
-                    sa.quantity * sell.price
-                    - sa.cost_basis
-                ),
-                0
-            )
-            -
-            COALESCE((
-                SELECT SUM(fees)
-                FROM trades
-                WHERE portfolio_id = ?
-                  AND type = 'SELL'
-            ), 0)
-            AS realized_pl
-        FROM sale_allocations sa
-        JOIN trades sell
-            ON sell.id = sa.sell_trade_id
-        WHERE sell.portfolio_id = ?
-    """, (
-        portfolio_id,
-        portfolio_id
-    )).fetchone()
 
     realized_pl = calculate_portfolio_realized_pl(
         db,
@@ -1638,9 +1609,7 @@ def get_portfolio_metrics(
     )
 
     # --------------------------------------------------------
-    # Portfolio income: dividends and interest.
-    #
-    # Kept separate from trading realized P&L.
+    # Income breakdown
     # --------------------------------------------------------
 
     income_row = db.execute("""
@@ -1667,56 +1636,24 @@ def get_portfolio_metrics(
         WHERE portfolio_id = ?
     """, (portfolio_id,)).fetchone()
 
-    total_income = float(income_row["total_income"])
-    dividend_income = float(income_row["dividend_income"])
-    interest_income = float(income_row["interest_income"])
+    total_income = float(
+        income_row["total_income"]
+    )
 
-    portfolio_realized_profit = realized_pl + total_income
+    dividend_income = float(
+        income_row["dividend_income"]
+    )
 
-    # Without initial capital, don't expose equity metrics.
-    if capital is None:
-        return {
-            "enabled": False,
-            "realized_pl": realized_pl,
-            "available_cash": None,
-            "current_equity": None,
-            "equity_peak": None,
-            "drawdown_percent": None,
-            "trading_capital": None,
-            "total_income": total_income,
-            "dividend_income": dividend_income,
-            "interest_income": interest_income,
-            "portfolio_realized_profit": portfolio_realized_profit,
-        }
+    interest_income = float(
+        income_row["interest_income"]
+    )
+
+    portfolio_realized_profit = (
+        realized_pl + total_income
+    )
 
     # --------------------------------------------------------
-    # Calculate actual available cash.
-    #
-    # This remains independent of realized-performance equity.
-    # --------------------------------------------------------
-
-    row = db.execute("""
-        SELECT
-            COALESCE(
-                SUM(
-                    CASE
-                        WHEN type = 'BUY'
-                            THEN quantity * price + fees
-
-                        WHEN type = 'SELL'
-                            THEN -(quantity * price - fees)
-
-                        ELSE 0
-                    END
-                ),
-                0
-            ) AS net_cash_used
-        FROM trades
-        WHERE portfolio_id = ?
-    """, (portfolio_id,)).fetchone()
-
-    # --------------------------------------------------------
-    # Capital contributions and withdrawals.
+    # Capital contributions and withdrawals
     # --------------------------------------------------------
 
     capital_flow = db.execute("""
@@ -1735,6 +1672,7 @@ def get_portfolio_metrics(
                 ),
                 0
             ) AS net_contributions
+
         FROM capital_transactions
         WHERE portfolio_id = ?
     """, (portfolio_id,)).fetchone()
@@ -1744,183 +1682,186 @@ def get_portfolio_metrics(
     )
 
     # --------------------------------------------------------
-    # REALIZED PERFORMANCE EQUITY
-    #
-    # Market value is deliberately excluded.
+    # Initial capital not configured
     # --------------------------------------------------------
 
-    current_equity = (
-        float(capital)
-        + net_contributions
-        + realized_pl
-        + total_income
-    )
+    if capital is None:
 
-    trading_capital = current_equity
+        return {
+            "enabled": False,
+            "realized_pl": realized_pl,
+            "available_cash": None,
+            "current_equity": None,
+            "equity_peak": None,
+            "drawdown_percent": None,
+            "nav": None,
+            "peak_nav": None,
+            "units": None,
+            "net_contributions": net_contributions,
+            "trading_capital": None,
+            "total_income": total_income,
+            "dividend_income": dividend_income,
+            "interest_income": interest_income,
+            "portfolio_realized_profit":
+                portfolio_realized_profit
+        }
 
-    # Actual available cash, used for withdrawal validation.
-    available_cash = (
-        float(capital)
-        + net_contributions
-        - float(row["net_cash_used"])
-        + total_income
-    )
+    capital = float(capital)
 
     # --------------------------------------------------------
-    # NAV-based performance accounting
+    # Read the latest authoritative performance snapshot.
     # --------------------------------------------------------
 
-    state = db.execute("""
+    history = db.execute("""
         SELECT
-            units,
-            peak_nav,
-            baseline_equity
-        FROM portfolio_nav_state
-        WHERE portfolio_id = ?
-    """, (portfolio_id,)).fetchone()
-
-    # Establish a fresh baseline on first use.
-    if state is None:
-
-        if current_equity <= 0:
-            return {
-                "enabled": True,
-                "realized_pl": realized_pl,
-                "available_cash": available_cash,
-                "current_equity": current_equity,
-                "equity_peak": None,
-                "drawdown_percent": None,
-                "nav": None,
-                "peak_nav": None,
-                "units": None,
-                "net_contributions": net_contributions,
-                "trading_capital": trading_capital,
-                "total_income": total_income,
-                "dividend_income": dividend_income,
-                "interest_income": interest_income,
-                "portfolio_realized_profit": portfolio_realized_profit,
-            }
-
-        # Exclude accumulated income from the initial NAV baseline.
-        # This ensures income is recognized as performance even
-        # if NAV is initialized after the first income transaction.
-
-        baseline_equity = current_equity - total_income
-
-        if baseline_equity <= 0:
-            baseline_equity = current_equity
-
-        units = baseline_equity / 100.0
-
-        # Remove any incompatible previous equity history.
-        db.execute("""
-            DELETE FROM portfolio_equity_history
-            WHERE portfolio_id = ?
-        """, (portfolio_id,))
-
-        db.execute("""
-            INSERT INTO portfolio_nav_state(
-                portfolio_id,
-                units,
-                peak_nav,
-                baseline_equity
-            )
-            VALUES (?, ?, 100, ?)
-        """, (
-            portfolio_id,
-            units,
-            baseline_equity
-        ))
-
-        peak_nav = 100.0
-
-    else:
-
-        units = float(state["units"])
-        peak_nav = float(state["peak_nav"])
-
-    if units <= 0:
-        raise ValueError("Invalid portfolio NAV units.")
-
-    nav = current_equity / units
-
-    peak_nav = max(
-        peak_nav,
-        nav
-    )
-
-    drawdown_percent = (
-        (nav / peak_nav - 1.0) * 100.0
-        if peak_nav > 0 else 0.0
-    )
-
-    today = date.today().isoformat()
-
-    # --------------------------------------------------------
-    # Persist NAV state and daily equity history
-    # --------------------------------------------------------
-
-    db.execute("""
-        UPDATE portfolio_nav_state
-        SET
-            peak_nav = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE portfolio_id = ?
-    """, (
-        peak_nav,
-        portfolio_id
-    ))
-
-    db.execute("""
-        INSERT INTO portfolio_equity_history(
-            portfolio_id,
             recorded_date,
             equity,
             equity_peak,
             drawdown_percent,
+            cash_balance,
             nav,
             peak_nav,
             units
+
+        FROM portfolio_equity_history
+
+        WHERE portfolio_id = ?
+
+        ORDER BY recorded_date DESC, id DESC
+
+        LIMIT 1
+    """, (portfolio_id,)).fetchone()
+
+    # --------------------------------------------------------
+    # Performance values from reconstructed history.
+    # --------------------------------------------------------
+
+    if history is not None:
+
+        current_equity = float(
+            history["equity"]
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 
-        ON CONFLICT(portfolio_id, recorded_date)
-        DO UPDATE SET
-            equity = excluded.equity,
-            equity_peak = excluded.equity_peak,
-            drawdown_percent = excluded.drawdown_percent,
-            nav = excluded.nav,
-            peak_nav = excluded.peak_nav,
-            units = excluded.units
-    """, (
-        portfolio_id,
-        today,
-        current_equity,
-        peak_nav * units,
-        drawdown_percent,
-        nav,
-        peak_nav,
-        units
-    ))
+        available_cash = float(
+            history["cash_balance"]
+        )
 
-    db.commit()
+        equity_peak = float(
+            history["equity_peak"]
+        )
+
+        drawdown_percent = float(
+            history["drawdown_percent"]
+        )
+
+        nav = (
+            float(history["nav"])
+            if history["nav"] is not None
+            else None
+        )
+
+        peak_nav = (
+            float(history["peak_nav"])
+            if history["peak_nav"] is not None
+            else None
+        )
+
+        units = (
+            float(history["units"])
+            if history["units"] is not None
+            else None
+        )
+
+    else:
+
+        # ----------------------------------------------------
+        # Fallback for portfolios without reconstructed
+        # performance history.
+        #
+        # This is a temporary compatibility fallback.
+        # Patch 2 transaction integration will ensure that
+        # configured portfolios are rebuilt when their
+        # transactions are modified.
+        # ----------------------------------------------------
+
+        current_equity = (
+            capital
+            + net_contributions
+            + realized_pl
+            + total_income
+        )
+
+        cash_row = db.execute("""
+            SELECT
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN type = 'BUY'
+                                THEN quantity * price + fees
+
+                            WHEN type = 'SELL'
+                                THEN -(quantity * price - fees)
+
+                            ELSE 0
+                        END
+                    ),
+                    0
+                ) AS net_cash_used
+
+            FROM trades
+            WHERE portfolio_id = ?
+        """, (portfolio_id,)).fetchone()
+
+        available_cash = (
+            capital
+            + net_contributions
+            - float(cash_row["net_cash_used"])
+            + total_income
+        )
+
+        equity_peak = None
+        drawdown_percent = None
+        nav = None
+        peak_nav = None
+        units = None
+
+    # --------------------------------------------------------
+    # Preserve existing dashboard response fields.
+    # --------------------------------------------------------
+
+    trading_capital = current_equity
 
     return {
         "enabled": True,
+
         "realized_pl": realized_pl,
+
         "available_cash": available_cash,
+
         "current_equity": current_equity,
-        "equity_peak": peak_nav * units,
+
+        "equity_peak": equity_peak,
+
         "drawdown_percent": drawdown_percent,
+
         "nav": nav,
+
         "peak_nav": peak_nav,
+
         "units": units,
+
         "net_contributions": net_contributions,
+
         "trading_capital": trading_capital,
+
         "total_income": total_income,
+
         "dividend_income": dividend_income,
+
         "interest_income": interest_income,
-        "portfolio_realized_profit": portfolio_realized_profit,
+
+        "portfolio_realized_profit":
+            portfolio_realized_profit
     }
 
 def create_trade(db, data):
