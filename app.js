@@ -2738,7 +2738,7 @@ function renderCapitalTransactions(transactions) {
     if (!transactions.length) {
         tbody.innerHTML = `
             <tr>
-                <td colspan="6">
+                <td colspan="7">
                     No capital transactions yet.
                 </td>
             </tr>
@@ -2765,10 +2765,81 @@ function renderCapitalTransactions(transactions) {
             <td>${Number(tx.units).toFixed(4)}</td>
 
             <td>${escapeHtml(tx.notes || "")}</td>
+
+            <td>
+                <button
+                    type="button"
+                    class="secondary-button"
+                    data-delete-capital-id="${Number(tx.id)}"
+                >
+                    Delete
+                </button>
+            </td>
         </tr>
     `).join("");
 }
 
+document
+    .getElementById("capitalTransactionsBody")
+    .addEventListener("click", async event => {
+
+        const button = event.target.closest(
+            "[data-delete-capital-id]"
+        );
+
+        if (!button) {
+            return;
+        }
+
+        const transactionId = Number(
+            button.dataset.deleteCapitalId
+        );
+
+        if (
+            !Number.isInteger(transactionId) ||
+            transactionId <= 0
+        ) {
+            return;
+        }
+
+        const confirmed = confirm(
+            "Delete this capital transaction?\n\n" +
+            "Historical equity and NAV will be " +
+            "recalculated from its transaction date."
+        );
+
+        if (!confirmed) {
+            return;
+        }
+
+        button.disabled = true;
+
+        try {
+
+            await api(
+                "delete_capital_transaction",
+                {
+                    method: "POST",
+                    body: {
+                        portfolio_id: selectedPortfolioId,
+                        transaction_id: transactionId
+                    }
+                }
+            );
+
+            // Reload dashboard and capital history.
+            await loadPortfolio();
+
+        } catch (error) {
+
+            alert(
+                "Unable to delete capital transaction: " +
+                error.message
+            );
+
+            button.disabled = false;
+        }
+    });
 
 /* =========================================================
    Portfolio Income Management
@@ -3275,15 +3346,15 @@ function renderTrades(
             <td>
                 ${escapeHtml(trade.trade_date)}
             </td>
-        
+
             <td>
                 ${escapeHtml(trade.type)}
             </td>
-        
+
             <td>
                 ${escapeHtml(trade.symbol)}
             </td>
-        
+
             <td>
                 ${
                     trade.quantity == null
@@ -3291,7 +3362,7 @@ function renderTrades(
                         : formatNumber(trade.quantity)
                 }
             </td>
-        
+
             <td>
                 ${
                     trade.price == null
@@ -3302,14 +3373,14 @@ function renderTrades(
                         )
                 }
             </td>
-        
+
             <td>
                 ${formatMoney(
                     trade.fees || 0,
                     trade.currency
                 )}
             </td>
-        
+
             <td class=${trade.type === "SELL" && trade.realized_pl >= 0 ? "positive":"negative"}>
                 ${
                     trade.type === "SELL" &&
@@ -3321,7 +3392,7 @@ function renderTrades(
                         : ""
                 }
             </td>
-        
+
             <td class=${trade.type === "SELL" && trade.realized_pl >= 0 ? "positive":"negative"}>
                 ${
                     trade.type === "SELL" &&
@@ -3332,7 +3403,7 @@ function renderTrades(
                         : ""
                 }
             </td>
-        
+
             <td>
                 ${
                     trade.type === "SELL" &&
@@ -3344,13 +3415,13 @@ function renderTrades(
                         : ""
                 }
             </td>
-        
+
             <td>${split}</td>
-        
+
             <td>
                 ${escapeHtml(trade.notes || "")}
             </td>
-        
+
             <td class="actions">
                 <button
                     type="button"
@@ -3360,7 +3431,7 @@ function renderTrades(
                 >
                     ✏️
                 </button>
-        
+
                 <button
                     type="button"
                     class="delete-button"
