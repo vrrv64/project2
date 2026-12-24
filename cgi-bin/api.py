@@ -623,6 +623,7 @@ def delete_portfolio(db, data):
     }
 
 def set_initial_capital(db, data):
+
     portfolio_id = as_positive_int(
         required(data, "portfolio_id"),
         "portfolio_id"
@@ -640,33 +641,53 @@ def set_initial_capital(db, data):
             "initial_capital"
         )
 
-    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute("BEGIN IMMEDIATE")
 
-    db.execute("""
-        UPDATE portfolios
-        SET initial_capital = ?
-        WHERE id = ?
-    """, (capital, portfolio_id))
+        db.execute("""
+            UPDATE portfolios
+            SET initial_capital = ?
+            WHERE id = ?
+        """, (
+            capital,
+            portfolio_id
+        ))
 
-    # A changed capital assumption establishes a new
-    # equity-peak baseline.
-    db.execute("""
-        DELETE FROM portfolio_equity_history
-        WHERE portfolio_id = ?
-    """, (portfolio_id,))
+        if capital is None:
 
-    db.execute("""
-        DELETE FROM portfolio_nav_state
-        WHERE portfolio_id = ?
-    """, (portfolio_id,))
+            db.execute("""
+                DELETE FROM portfolio_equity_history
+                WHERE portfolio_id = ?
+            """, (portfolio_id,))
 
-    db.commit()
+            db.execute("""
+                DELETE FROM portfolio_nav_state
+                WHERE portfolio_id = ?
+            """, (portfolio_id,))
+
+        else:
+
+            # Changing initial capital changes the
+            # opening baseline. Always rebuild fully.
+            rebuild_portfolio_performance(
+                db,
+                portfolio_id
+            )
+
+        db.commit()
+
+    except ValueError as exc:
+        db.rollback()
+        error(str(exc), 409)
+
+    except Exception:
+        db.rollback()
+        raise
 
     return {
         "portfolio_id": portfolio_id,
         "initial_capital": capital
     }
-
 
 def save_portfolio_fees(db, data):
     portfolio_id = as_positive_int(
@@ -895,7 +916,11 @@ def calculate_portfolio_realized_pl(db, portfolio_id):
 # Chronological portfolio performance engine
 # ------------------------------------------------------------
 
-def collect_portfolio_events(db, portfolio_id):
+def collect_portfolio_events(
+    db,
+    portfolio_id,
+    from_date=None
+):
     """
     Collect all portfolio events in deterministic processing order.
 
@@ -923,8 +948,9 @@ def collect_portfolio_events(db, portfolio_id):
             fees
         FROM trades
         WHERE portfolio_id = ?
+            AND (? IS NULL OR trade_date >= ?)
         ORDER BY trade_date, id
-    """, (portfolio_id,)).fetchall()
+    """, (portfolio_id, from_date, from_date)).fetchall()
 
     for row in rows:
         events.append({
@@ -950,8 +976,9 @@ def collect_portfolio_events(db, portfolio_id):
             amount
         FROM portfolio_income
         WHERE portfolio_id = ?
+            AND (? IS NULL OR transaction_date >= ?)
         ORDER BY transaction_date, id
-    """, (portfolio_id,)).fetchall()
+    """, (portfolio_id, from_date, from_date)).fetchall()
 
     for row in rows:
         events.append({
@@ -975,8 +1002,9 @@ def collect_portfolio_events(db, portfolio_id):
             amount
         FROM capital_transactions
         WHERE portfolio_id = ?
+            AND (? IS NULL OR transaction_date >= ?)
         ORDER BY transaction_date, id
-    """, (portfolio_id,)).fetchall()
+    """, (portfolio_id, from_date, from_date)).fetchall()
 
     for row in rows:
         events.append({
@@ -1005,28 +1033,20 @@ def collect_portfolio_events(db, portfolio_id):
 
 def rebuild_portfolio_performance(
     db,
-    portfolio_id
+    portfolio_id,
+    from_date=None
 ):
     """
-    Completely reconstruct realized portfolio performance.
+    Rebuild realized portfolio performance.
 
-    Rebuilds:
-        - Realized equity
-        - Cash balance
-        - NAV
-        - Peak NAV
-        - Equity peak
-        - Drawdown
-        - Outstanding NAV units
+    Full rebuild:
+        from_date=None
 
-    Initial capital is treated as the opening balance one
-    calendar day before the earliest transaction.
+    Incremental rebuild:
+        Resume from the last snapshot before from_date.
 
-    This function DOES NOT commit the database transaction.
-    The caller is responsible for committing or rolling back.
-
-    FIFO allocations must already have been rebuilt before
-    calling this function.
+    The caller must manage the database transaction.
+    FIFO allocations must already be rebuilt.
     """
 
     portfolio = get_portfolio(
@@ -1044,86 +1064,196 @@ def rebuild_portfolio_performance(
 
     initial_capital = float(initial_capital)
 
-    if not math.isfinite(initial_capital) or initial_capital <= 0:
+    if (
+        not math.isfinite(initial_capital)
+        or initial_capital <= 0
+    ):
         raise ValueError(
             "Initial capital must be greater than zero."
         )
 
-    # --------------------------------------------------------
-    # Collect chronological events
-    # --------------------------------------------------------
+    # Validate incremental date.
+    if from_date is not None:
+        try:
+            parsed_date = date.fromisoformat(
+                str(from_date)
+            )
+        except (TypeError, ValueError):
+            raise ValueError(
+                "Invalid performance rebuild date."
+            )
 
-    events = collect_portfolio_events(
-        db,
-        portfolio_id
-    )
+        if parsed_date.isoformat() != str(from_date):
+            raise ValueError(
+                "Invalid performance rebuild date."
+            )
 
-    # --------------------------------------------------------
-    # Opening baseline
-    # --------------------------------------------------------
+    # Find the earliest event in the portfolio.
+    earliest_row = db.execute("""
+        SELECT MIN(event_date) AS earliest_date
+        FROM (
+            SELECT trade_date AS event_date
+            FROM trades
+            WHERE portfolio_id = ?
 
-    equity = initial_capital
-    cash_balance = initial_capital
+            UNION ALL
 
-    nav = 100.0
-    peak_nav = 100.0
+            SELECT transaction_date AS event_date
+            FROM portfolio_income
+            WHERE portfolio_id = ?
 
-    units = initial_capital / 100.0
+            UNION ALL
 
-    equity_peak = initial_capital
-
-    baseline_date = None
-
-    if events:
-        earliest_date = date.fromisoformat(
-            events[0]["date"]
+            SELECT transaction_date AS event_date
+            FROM capital_transactions
+            WHERE portfolio_id = ?
         )
+    """, (
+        portfolio_id,
+        portfolio_id,
+        portfolio_id
+    )).fetchone()
 
-        baseline_date = (
-            earliest_date - timedelta(days=1)
+    earliest_date = earliest_row["earliest_date"]
+
+    expected_baseline_date = None
+
+    if earliest_date:
+        expected_baseline_date = (
+            date.fromisoformat(earliest_date)
+            - timedelta(days=1)
         ).isoformat()
 
-    # --------------------------------------------------------
-    # Clear previous calculated history.
-    #
-    # This is safe because the caller must execute this
-    # function inside the same transaction as the mutation.
-    # --------------------------------------------------------
-
-    db.execute("""
-        DELETE FROM portfolio_equity_history
-        WHERE portfolio_id = ?
-    """, (portfolio_id,))
+    incremental = False
+    snapshot = None
 
     # --------------------------------------------------------
-    # Opening history snapshot
+    # Decide whether incremental rebuilding is safe.
     # --------------------------------------------------------
 
-    if baseline_date is not None:
+    if from_date is not None and expected_baseline_date:
+
+        first_history = db.execute("""
+            SELECT recorded_date
+            FROM portfolio_equity_history
+            WHERE portfolio_id = ?
+            ORDER BY recorded_date
+            LIMIT 1
+        """, (portfolio_id,)).fetchone()
+
+        # The existing opening baseline must still match
+        # the current earliest event.
+        if (
+            first_history is not None
+            and first_history["recorded_date"]
+                == expected_baseline_date
+            and from_date > expected_baseline_date
+        ):
+
+            snapshot = db.execute("""
+                SELECT
+                    recorded_date,
+                    equity,
+                    equity_peak,
+                    cash_balance,
+                    nav,
+                    peak_nav,
+                    units
+                FROM portfolio_equity_history
+                WHERE portfolio_id = ?
+                  AND recorded_date < ?
+                ORDER BY recorded_date DESC
+                LIMIT 1
+            """, (
+                portfolio_id,
+                from_date
+            )).fetchone()
+
+            if snapshot is not None:
+                incremental = True
+
+    # --------------------------------------------------------
+    # Restore state or initialize a full rebuild.
+    # --------------------------------------------------------
+
+    if incremental:
+
+        equity = float(snapshot["equity"])
+        equity_peak = float(snapshot["equity_peak"])
+        cash_balance = float(snapshot["cash_balance"])
+        nav = float(snapshot["nav"])
+        peak_nav = float(snapshot["peak_nav"])
+        units = float(snapshot["units"])
+
+        baseline_date = expected_baseline_date
+
+        # Retain all snapshots before the rebuild date.
+        db.execute("""
+            DELETE FROM portfolio_equity_history
+            WHERE portfolio_id = ?
+              AND recorded_date >= ?
+        """, (
+            portfolio_id,
+            from_date
+        ))
+
+        # Fetch only events that need replaying.
+        events = collect_portfolio_events(
+            db,
+            portfolio_id,
+            from_date
+        )
+
+    else:
+
+        # Full rebuild / recovery.
+        equity = initial_capital
+        cash_balance = initial_capital
+
+        nav = 100.0
+        peak_nav = 100.0
+        units = initial_capital / 100.0
+
+        equity_peak = initial_capital
+
+        baseline_date = expected_baseline_date
+
+        events = collect_portfolio_events(
+            db,
+            portfolio_id
+        )
 
         db.execute("""
-            INSERT INTO portfolio_equity_history (
+            DELETE FROM portfolio_equity_history
+            WHERE portfolio_id = ?
+        """, (portfolio_id,))
+
+        # Opening baseline snapshot.
+        if baseline_date is not None:
+
+            db.execute("""
+                INSERT INTO portfolio_equity_history (
+                    portfolio_id,
+                    recorded_date,
+                    equity,
+                    equity_peak,
+                    drawdown_percent,
+                    nav,
+                    peak_nav,
+                    units,
+                    cash_balance
+                )
+                VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
+            """, (
                 portfolio_id,
-                recorded_date,
+                baseline_date,
                 equity,
                 equity_peak,
-                drawdown_percent,
                 nav,
                 peak_nav,
                 units,
                 cash_balance
-            )
-            VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
-        """, (
-            portfolio_id,
-            baseline_date,
-            equity,
-            equity_peak,
-            nav,
-            peak_nav,
-            units,
-            cash_balance
-        ))
+            ))
 
     # --------------------------------------------------------
     # Process events one by one.
@@ -1418,6 +1548,25 @@ def rebuild_portfolio_performance(
         "units": units,
         "event_count": len(events)
     }
+
+def rebuild_portfolio_performance_if_enabled(
+    db,
+    portfolio_id,
+    from_date
+):
+    portfolio = get_portfolio(
+        db,
+        portfolio_id
+    )
+
+    if portfolio["initial_capital"] is None:
+        return None
+
+    return rebuild_portfolio_performance(
+        db,
+        portfolio_id,
+        from_date
+    )
 
 def get_normalized_trade_r_configs(db, portfolio_id):
     """
@@ -2004,6 +2153,12 @@ def create_trade(db, data):
             portfolio_id
         )
 
+        rebuild_portfolio_performance_if_enabled(
+            db,
+            portfolio_id,
+            trade_date
+        )
+
         # -------------------------------------------------
         # 5. Commit everything atomically.
         # -------------------------------------------------
@@ -2532,6 +2687,11 @@ def update_trade(db, data):
 
         fees = 0.0
 
+    rebuild_from_date = min(
+        existing["trade_date"],
+        trade_date
+    )
+
     try:
         db.execute("BEGIN IMMEDIATE")
 
@@ -2565,7 +2725,17 @@ def update_trade(db, data):
 
         # Rebuild all FIFO relationships because changing
         # any historical transaction can affect later sells.
-        lots_by_symbol = rebuild_fifo(db, portfolio_id)
+
+        lots_by_symbol = rebuild_fifo(
+            db,
+            portfolio_id
+        )
+
+        rebuild_portfolio_performance_if_enabled(
+            db,
+            portfolio_id,
+            rebuild_from_date
+        )
 
         db.commit()
 
@@ -2611,6 +2781,8 @@ def delete_trade(db, data):
 
     portfolio_id = existing["portfolio_id"]
 
+    rebuild_from_date = existing["trade_date"]
+
     try:
         db.execute("BEGIN IMMEDIATE")
 
@@ -2620,10 +2792,19 @@ def delete_trade(db, data):
         """, (trade_id,))
 
         # Rebuild FIFO and remove stale R-level records.
-        lots_by_symbol = rebuild_fifo(db, portfolio_id)
+
+        lots_by_symbol = rebuild_fifo(
+            db,
+            portfolio_id
+        )
+
+        rebuild_portfolio_performance_if_enabled(
+            db,
+            portfolio_id,
+            rebuild_from_date
+        )
 
         db.commit()
-
     except ValueError as exc:
         db.rollback()
         error(str(exc), 409)
@@ -4401,24 +4582,42 @@ def get_capital_transactions(db, portfolio_id):
     return [dict(row) for row in rows]
 
 def create_capital_transaction(db, data):
+
     portfolio_id = as_positive_int(
         required(data, "portfolio_id"),
         "portfolio_id"
     )
 
-    get_portfolio(db, portfolio_id)
+    portfolio = get_portfolio(
+        db,
+        portfolio_id
+    )
+
+    if portfolio["initial_capital"] is None:
+        error(
+            "Configure initial capital before "
+            "recording capital transactions."
+        )
 
     transaction_type = str(
         required(data, "type")
-    ).upper()
+    ).upper().strip()
 
-    if transaction_type not in {"DEPOSIT", "WITHDRAWAL"}:
-        error("Type must be DEPOSIT or WITHDRAWAL.")
+    if transaction_type not in {
+        "DEPOSIT",
+        "WITHDRAWAL"
+    }:
+        error(
+            "Type must be DEPOSIT or WITHDRAWAL."
+        )
 
     amount = as_positive_float(
         required(data, "amount"),
         "amount"
     )
+
+    if not math.isfinite(amount):
+        error("Amount must be finite.")
 
     transaction_date = (
         data.get("transaction_date")
@@ -4427,38 +4626,9 @@ def create_capital_transaction(db, data):
 
     validate_date(transaction_date)
 
-    notes = str(data.get("notes") or "").strip()
-
-    # Initialize/read NAV using realized-performance equity.
-    # Market prices are not required.
-    metrics = get_portfolio_metrics(
-        db,
-        portfolio_id
-    )
-
-    nav = metrics["nav"]
-    units = metrics["units"]
-
-    if nav is None or nav <= 0:
-        error("A valid positive NAV is required.")
-
-    if transaction_type == "WITHDRAWAL":
-        if amount > metrics["available_cash"] + EPSILON:
-            error(
-                "Withdrawal exceeds available cash."
-            )
-
-        units_delta = amount / nav
-        new_units = units - units_delta
-
-        if new_units <= EPSILON:
-            error(
-                "Withdrawal would redeem all portfolio units."
-            )
-
-    else:
-        units_delta = amount / nav
-        new_units = units + units_delta
+    notes = str(
+        data.get("notes") or ""
+    ).strip()
 
     try:
         db.execute("BEGIN IMMEDIATE")
@@ -4473,43 +4643,141 @@ def create_capital_transaction(db, data):
                 nav,
                 notes
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, 0, 0, ?)
         """, (
             portfolio_id,
             transaction_date,
             transaction_type,
             amount,
-            units_delta,
-            nav,
             notes
         ))
 
-        db.execute("""
-            UPDATE portfolio_nav_state
-            SET
-                units = ?,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE portfolio_id = ?
+        transaction_id = cursor.lastrowid
+
+        # Recalculate from the capital transaction date.
+        #
+        # This validates historical cash availability
+        # and recalculates NAV/units for all subsequent
+        # capital transactions.
+        rebuild_portfolio_performance(
+            db,
+            portfolio_id,
+            transaction_date
+        )
+
+        db.commit()
+
+    except ValueError as exc:
+        db.rollback()
+        error(str(exc), 409)
+
+    except sqlite3.Error as exc:
+        db.rollback()
+        error(
+            f"Database error: {exc}",
+            500
+        )
+
+    except Exception:
+        db.rollback()
+        raise
+
+    row = db.execute("""
+        SELECT *
+        FROM capital_transactions
+        WHERE id = ?
+          AND portfolio_id = ?
+    """, (
+        transaction_id,
+        portfolio_id
+    )).fetchone()
+
+    return {
+        "success": True,
+        "transaction": dict(row)
+    }
+
+def delete_capital_transaction(db, data):
+
+    portfolio_id = as_positive_int(
+        required(data, "portfolio_id"),
+        "portfolio_id"
+    )
+
+    transaction_id = as_positive_int(
+        required(data, "transaction_id"),
+        "transaction_id"
+    )
+
+    portfolio = get_portfolio(
+        db,
+        portfolio_id
+    )
+
+    if portfolio["initial_capital"] is None:
+        error("Initial capital is not configured.")
+
+    try:
+        db.execute("BEGIN IMMEDIATE")
+
+        existing = db.execute("""
+            SELECT transaction_date
+            FROM capital_transactions
+            WHERE id = ?
+              AND portfolio_id = ?
         """, (
-            new_units,
+            transaction_id,
+            portfolio_id
+        )).fetchone()
+
+        if existing is None:
+            db.rollback()
+            error("Capital transaction not found.", 404)
+
+        rebuild_from_date = existing["transaction_date"]
+
+        cursor = db.execute("""
+            DELETE FROM capital_transactions
+            WHERE id = ?
+              AND portfolio_id = ?
+        """, (
+            transaction_id,
             portfolio_id
         ))
 
+        if cursor.rowcount == 0:
+            raise ValueError(
+                "Capital transaction not found."
+            )
+
+        rebuild_portfolio_performance(
+            db,
+            portfolio_id,
+            rebuild_from_date
+        )
+
         db.commit()
+
+    except ValueError as exc:
+        db.rollback()
+        error(str(exc), 409)
+
+    except sqlite3.Error as exc:
+        db.rollback()
+        error(
+            f"Database error: {exc}",
+            500
+        )
 
     except Exception:
         db.rollback()
         raise
 
     return {
-        "transaction_id": cursor.lastrowid,
-        "portfolio_id": portfolio_id,
-        "type": transaction_type,
-        "amount": amount,
-        "nav": nav,
-        "units": units_delta
+        "success": True,
+        "deleted_transaction_id": transaction_id,
+        "portfolio_id": portfolio_id
     }
-
 
 # ------------------------------------------------------------
 # Portfolio income
@@ -4611,11 +4879,13 @@ def create_income_transaction(db, data):
 
         income_id = cursor.lastrowid
 
+        rebuild_portfolio_performance_if_enabled(
+            db,
+            portfolio_id,
+            transaction_date
+        )
+
         db.commit()
-
-        # Refresh realized equity, available cash and NAV.
-        get_portfolio_metrics(db, portfolio_id)
-
     except Exception:
         db.rollback()
         raise
@@ -4766,6 +5036,22 @@ def delete_income_transaction(db, data):
     try:
         db.execute("BEGIN IMMEDIATE")
 
+        existing = db.execute("""
+            SELECT transaction_date
+            FROM portfolio_income
+            WHERE id = ?
+              AND portfolio_id = ?
+        """, (
+            income_id,
+            portfolio_id
+        )).fetchone()
+
+        if existing is None:
+            db.rollback()
+            error("Income transaction not found.", 404)
+
+        rebuild_from_date = existing["transaction_date"]
+
         cursor = db.execute("""
             DELETE FROM portfolio_income
             WHERE id = ?
@@ -4779,10 +5065,13 @@ def delete_income_transaction(db, data):
             db.rollback()
             error("Income transaction not found.", 404)
 
-        db.commit()
+        rebuild_portfolio_performance_if_enabled(
+            db,
+            portfolio_id,
+            rebuild_from_date
+        )
 
-        # Refresh realized equity, available cash and NAV.
-        get_portfolio_metrics(db, portfolio_id)
+        db.commit()
 
     except SystemExit:
         raise
@@ -5066,6 +5355,12 @@ def main():
 
         elif action == "add_capital_transaction":
             result = create_capital_transaction(
+                db,
+                request
+            )
+
+        elif action == "delete_capital_transaction":
+            result = delete_capital_transaction(
                 db,
                 request
             )
