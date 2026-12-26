@@ -813,6 +813,38 @@ def get_trade_lot_performance_metrics(
         if closed else None
     )
 
+    # Percentage returns for completed BUY lots.
+    # If any completed lot has no meaningful acquisition
+    # cost, percentage averages cannot be reported reliably.
+
+    if any(
+        lot["return_percent"] is None
+        for lot in closed
+    ):
+        average_win_percent = None
+        average_loss_percent = None
+
+    else:
+        winning_returns = [
+            lot["return_percent"]
+            for lot in wins
+        ]
+
+        losing_returns = [
+            lot["return_percent"]
+            for lot in losses
+        ]
+
+        average_win_percent = (
+            sum(winning_returns) / len(winning_returns)
+            if winning_returns else None
+        )
+
+        average_loss_percent = (
+            sum(losing_returns) / len(losing_returns)
+            if losing_returns else None
+        )
+
     # R statistics only use completed lots with a valid
     # original risk baseline.
     configured = [
@@ -871,6 +903,8 @@ def get_trade_lot_performance_metrics(
         "gross_profit": gross_profit,
         "gross_loss": gross_loss,
         "profit_factor": profit_factor,
+        "average_win_percent": average_win_percent,
+        "average_loss_percent": average_loss_percent,
 
         "configured_completed_trades": len(configured),
         "unconfigured_completed_trades": (

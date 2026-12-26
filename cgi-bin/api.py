@@ -4238,172 +4238,38 @@ def get_trade_r_history_api(db, data):
         )
     }
 
-
 def get_performance_metrics(db, portfolio_id):
+    """
+    Calculate portfolio performance using individual BUY lots.
+
+    Fully closed BUY lots count as completed trades.
+    R statistics use only completed lots with valid
+    initial-risk configurations.
+
+    The response structure remains compatible with
+    the existing analytics.js frontend.
+    """
+
     get_portfolio(db, portfolio_id)
 
-    normalized_r_configs = get_normalized_trade_r_configs(
-        db,
-        portfolio_id
-    )
+    try:
+        # Ensure FIFO allocations are authoritative.
+        rebuild_fifo(db, portfolio_id)
 
-    # --------------------------------------------------------
-    # Fetch every SELL transaction and its FIFO allocations.
-    #
-    # Each SELL is one completed trade for performance metrics,
-    # regardless of whether its parent episode is still open.
-    #
-    # LEFT JOIN the R configuration so that a missing
-    # configuration on even one allocated BUY lot is detected.
-    # --------------------------------------------------------
-
-    rows = db.execute("""
-        SELECT
-            s.id AS sell_trade_id,
-            s.symbol,
-            s.price AS sell_price,
-            s.fees AS sell_fees,
-
-            sa.buy_trade_id,
-            sa.quantity AS allocated_quantity,
-            sa.cost_basis,
-
-            cfg.initial_risk_per_share
-
-        FROM trades s
-
-        LEFT JOIN sale_allocations sa
-            ON sa.sell_trade_id = s.id
-
-        LEFT JOIN trade_r_lot_configs cfg
-            ON cfg.buy_trade_id = sa.buy_trade_id
-
-        WHERE s.portfolio_id = ?
-          AND s.type = 'SELL'
-
-        ORDER BY s.trade_date, s.id, sa.id
-    """, (portfolio_id,)).fetchall()
-
-    # One result per SELL transaction.
-    results_by_sell = {}
-
-    for row in rows:
-
-        sell_id = row["sell_trade_id"]
-
-        if sell_id not in results_by_sell:
-            results_by_sell[sell_id] = {
-                "sell_trade_id": sell_id,
-                "symbol": row["symbol"],
-                "proceeds": 0.0,
-                "cost_basis": 0.0,
-                "sell_fees": float(row["sell_fees"] or 0),
-                "initial_risk": 0.0,
-                "has_valid_risk": True,
-                "buy_fees": 0.0,
-            }
-
-        result = results_by_sell[sell_id]
-
-        # Every SELL must have at least one FIFO allocation.
-        if row["buy_trade_id"] is None:
-            raise ValueError(
-                f"SELL transaction #{sell_id} "
-                "has no FIFO allocations."
+        lot_metrics = (
+            trade_r.get_trade_lot_performance_metrics(
+                db,
+                portfolio_id
             )
-
-        quantity = float(row["allocated_quantity"])
-        sell_price = float(row["sell_price"])
-        cost_basis = float(row["cost_basis"])
-
-        # Accumulate proceeds and allocated acquisition cost.
-        result["proceeds"] += quantity * sell_price
-        result["cost_basis"] += cost_basis
-
-        result["buy_fees"] += get_allocated_buy_fee(
-            db,
-            row["buy_trade_id"],
-            sell_id,
-            quantity
         )
 
-        # Initial risk is allocated proportionally to the
-        # quantity of each BUY lot consumed by this SELL.
-        config = normalized_r_configs.get(
-            row["buy_trade_id"]
-        )
+        db.commit()
 
-        risk_per_share = (
-            config["initial_risk_per_share"]
-            if (
-                config
-                and config.get(
-                    "risk_configuration_valid",
-                    False
-                )
-            )
-            else None
-        )
+    except (ValueError, sqlite3.Error) as exc:
+        db.rollback()
+        error(str(exc), 409)
 
-        if (
-            risk_per_share is None
-            or float(risk_per_share) <= EPSILON
-        ):
-            result["has_valid_risk"] = False
-
-        else:
-            result["initial_risk"] += (
-                quantity * float(risk_per_share)
-            )
-
-    results = []
-
-    for result in results_by_sell.values():
-
-        realized_pl = (
-            result["proceeds"]
-            - result["cost_basis"]
-            - result["buy_fees"]
-            - result["sell_fees"]
-        )
-
-        # Percentage return is calculated against the cost
-        # basis allocated to this particular SELL.
-        return_percent = (
-            realized_pl / result["cost_basis"] * 100.0
-            if result["cost_basis"] > EPSILON
-            else None
-        )
-
-        risk_amount = (
-            result["initial_risk"]
-            if (
-                result["has_valid_risk"]
-                and result["initial_risk"] > EPSILON
-            )
-            else None
-        )
-
-        realized_r = (
-            realized_pl / risk_amount
-            if risk_amount is not None
-            else None
-        )
-
-        results.append({
-            "sell_trade_id": result["sell_trade_id"],
-            "symbol": result["symbol"],
-            "realized_pl": realized_pl,
-            "return_percent": return_percent,
-            "initial_risk": risk_amount,
-            "realized_r": realized_r
-        })
-
-    # --------------------------------------------------------
-    # No completed SELL transactions.
-    # --------------------------------------------------------
-
-    total_trades = len(results)
+    total_trades = lot_metrics["completed_trades"]
 
     if total_trades == 0:
         return {
@@ -4413,161 +4279,59 @@ def get_performance_metrics(db, portfolio_id):
             "message": "No completed trades yet."
         }
 
-    # --------------------------------------------------------
-    # Winning, losing and breakeven SELL transactions.
-    # --------------------------------------------------------
+    r_metrics = lot_metrics["r_metrics"]
 
-    wins = [
-        item for item in results
-        if item["realized_pl"] > EPSILON
-    ]
-
-    losses = [
-        item for item in results
-        if item["realized_pl"] < -EPSILON
-    ]
-
-    breakeven = (
-        total_trades - len(wins) - len(losses)
+    configured_trades = (
+        lot_metrics["configured_completed_trades"]
     )
 
-    win_rate = (
-        len(wins) / total_trades * 100.0
-    )
+    # Common statistics use all completed BUY lots.
+    result = {
+        "total_trades": total_trades,
+        "winning_trades": lot_metrics["winning_trades"],
+        "losing_trades": lot_metrics["losing_trades"],
+        "breakeven_trades": lot_metrics["breakeven_trades"],
+        "win_rate": lot_metrics["win_rate"],
+        "profit_factor": lot_metrics["profit_factor"],
 
-    # --------------------------------------------------------
-    # Profit factor.
-    # --------------------------------------------------------
+        # Additional information about the R sample.
+        "r_configured_trades": configured_trades,
+        "r_unconfigured_trades": (
+            lot_metrics["unconfigured_completed_trades"]
+        )
+    }
 
-    gross_profit = sum(
-        item["realized_pl"]
-        for item in wins
-    )
+    if configured_trades > 0:
 
-    gross_loss = abs(sum(
-        item["realized_pl"]
-        for item in losses
-    ))
+        result.update({
+            "mode": "r",
 
-    profit_factor = (
-        gross_profit / gross_loss
-        if gross_loss > EPSILON
-        else None
-    )
+            "average_r": r_metrics["average_r"],
+            "average_win_r": r_metrics["average_win_r"],
+            "average_loss_r": r_metrics["average_loss_r"],
 
-    # --------------------------------------------------------
-    # Average percentage returns.
-    #
-    # Use the same calculation in both R and percentage mode.
-    # If any SELL has no meaningful cost basis, percentages
-    # cannot be reported reliably.
-    # --------------------------------------------------------
-
-    if any(
-        item["return_percent"] is None
-        for item in results
-    ):
-        average_win_percent = None
-        average_loss_percent = None
+            "average_win_percent": (
+                lot_metrics["average_win_percent"]
+            ),
+            "average_loss_percent": (
+                lot_metrics["average_loss_percent"]
+            )
+        })
 
     else:
 
-        winning_returns = [
-            item["return_percent"]
-            for item in wins
-        ]
+        result.update({
+            "mode": "percentage",
 
-        losing_returns = [
-            item["return_percent"]
-            for item in losses
-        ]
+            "average_win_percent": (
+                lot_metrics["average_win_percent"]
+            ),
+            "average_loss_percent": (
+                lot_metrics["average_loss_percent"]
+            )
+        })
 
-        average_win_percent = (
-            sum(winning_returns) / len(winning_returns)
-            if winning_returns else None
-        )
-
-        average_loss_percent = (
-            sum(losing_returns) / len(losing_returns)
-            if losing_returns else None
-        )
-
-    # --------------------------------------------------------
-    # R mode is enabled only when every SELL transaction
-    # has a valid initial-risk baseline for all its allocations.
-    # --------------------------------------------------------
-
-    r_mode = all(
-        item["realized_r"] is not None
-        for item in results
-    )
-
-    if r_mode:
-
-        all_r = [
-            item["realized_r"]
-            for item in results
-        ]
-
-        winning_r = [
-            item["realized_r"]
-            for item in results
-            if item["realized_pl"] > EPSILON
-        ]
-
-        losing_r = [
-            item["realized_r"]
-            for item in results
-            if item["realized_pl"] < -EPSILON
-        ]
-
-        average_r = (
-            sum(all_r) / total_trades
-        )
-
-        average_win_r = (
-            sum(winning_r) / len(winning_r)
-            if winning_r else None
-        )
-
-        average_loss_r = (
-            sum(losing_r) / len(losing_r)
-            if losing_r else None
-        )
-
-        return {
-            "mode": "r",
-            "total_trades": total_trades,
-            "winning_trades": len(wins),
-            "losing_trades": len(losses),
-            "breakeven_trades": breakeven,
-            "win_rate": win_rate,
-            "average_r": average_r,
-            "average_win_r": average_win_r,
-            "average_loss_r": average_loss_r,
-            "profit_factor": profit_factor,
-            "average_win_percent": average_win_percent,
-            "average_loss_percent": average_loss_percent
-        }
-
-    # --------------------------------------------------------
-    # Percentage mode.
-    #
-    # Used if even one SELL transaction has an invalid
-    # initial-risk baseline.
-    # --------------------------------------------------------
-
-    return {
-        "mode": "percentage",
-        "total_trades": total_trades,
-        "winning_trades": len(wins),
-        "losing_trades": len(losses),
-        "breakeven_trades": breakeven,
-        "win_rate": win_rate,
-        "profit_factor": profit_factor,
-        "average_win_percent": average_win_percent,
-        "average_loss_percent": average_loss_percent
-    }
+    return result
 
 def get_capital_transactions(db, portfolio_id):
     get_portfolio(db, portfolio_id)
