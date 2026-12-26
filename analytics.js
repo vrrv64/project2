@@ -101,8 +101,9 @@ function renderAnalytics(metrics) {
 
     const isRMode = metrics.mode === "r";
 
-    modeBadge.textContent =
-        isRMode ? "R-Based Performance" : "Percentage-Based Performance";
+    modeBadge.textContent = isRMode
+        ? "Entry-level R Performance"
+        : "Entry-level Percentage Performance";
 
     modeBadge.classList.remove("hidden");
 
@@ -137,31 +138,38 @@ function renderAnalytics(metrics) {
 
     if (isRMode) {
 
+        const rSampleDescription =
+            `Based on ${metrics.r_configured_trades} of ` +
+            `${metrics.total_trades} completed BUY lots`;
+    
         cards.push(
             metricCard(
                 "Average R",
-                formatNumber(metrics.average_r) + "R"
+                formatNumber(metrics.average_r) + "R",
+                rSampleDescription
             )
         );
-
+    
         cards.push(
             metricCard(
                 "Average Winning R",
                 metrics.average_win_r == null
                     ? "N/A"
-                    : formatNumber(metrics.average_win_r) + "R"
+                    : formatNumber(metrics.average_win_r) + "R",
+                rSampleDescription
             )
         );
-
+    
         cards.push(
             metricCard(
                 "Average Losing R",
                 metrics.average_loss_r == null
                     ? "N/A"
-                    : formatNumber(metrics.average_loss_r) + "R"
+                    : formatNumber(metrics.average_loss_r) + "R",
+                rSampleDescription
             )
         );
-
+    
     } else {
 
         cards.splice(1, 0,
@@ -340,7 +348,7 @@ function renderEquityCurve(data) {
         ) {
             continue;
         }
-        
+
         const value = Number(rawValue);
 
         pointsByDate.set(item.date, {
@@ -436,7 +444,7 @@ function renderEquityCurve(data) {
         metric === "nav"
             ? data.hypothetical_nav
             : data.hypothetical_equity;
-    
+
     const hypotheticalValue =
         rawHypotheticalValue == null
             ? NaN
