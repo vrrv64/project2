@@ -14,6 +14,19 @@ let analyticsTradesSymbol = "";
 let analyticsTradesTotalPages = 0;
 let analyticsTradesRequestId = 0;
 let analyticsTradesSearchTimer = null;
+const TRADE_PERFORMANCE_BASIS_KEY =
+    "tradePerformanceBasis";
+
+let analyticsTradePerformanceBasis =
+    localStorage.getItem(
+        TRADE_PERFORMANCE_BASIS_KEY
+    ) === "exit"
+        ? "exit"
+        : "entry";
+
+let analyticsTradeLots = [];
+let analyticsTradeLotsPortfolioId = null;
+let analyticsCurrentTradesData = null;
 
 async function api(action, options = {}) {
 
@@ -691,7 +704,6 @@ function escapeAnalyticsHtml(value) {
         .replaceAll("'", "&#039;");
 }
 
-
 function formatAnalyticsTradeMoney(value, currency) {
 
     if (
@@ -716,6 +728,120 @@ function formatAnalyticsTradeMoney(value, currency) {
     }
 }
 
+function formatAnalyticsSignedMoney(value, currency) {
+
+    if (value == null || !Number.isFinite(Number(value))) {
+        return "—";
+    }
+
+    const number = Number(value);
+
+    const formatted = formatAnalyticsTradeMoney(
+        Math.abs(number),
+        currency
+    );
+
+    if (number > 0) {
+        return "+" + formatted;
+    }
+
+    if (number < 0) {
+        return "-" + formatted;
+    }
+
+    return formatted;
+}
+
+
+function formatAnalyticsSignedPercent(value) {
+
+    if (value == null || !Number.isFinite(Number(value))) {
+        return "—";
+    }
+
+    const number = Number(value);
+    const formatted = Math.abs(number).toFixed(2) + "%";
+
+    if (number > 0) {
+        return "+" + formatted;
+    }
+
+    if (number < 0) {
+        return "-" + formatted;
+    }
+
+    return formatted;
+}
+
+
+async function ensureAnalyticsTradeLots() {
+
+    if (
+        analyticsTradeLotsPortfolioId ===
+        analyticsPortfolioId
+    ) {
+        return;
+    }
+
+    const portfolioId = analyticsPortfolioId;
+
+    const data = await api("trade_lots", {
+        query: {
+            portfolio_id: portfolioId
+        }
+    });
+
+    // Avoid associating stale results with another portfolio.
+    if (
+        Number(portfolioId) !==
+        Number(analyticsPortfolioId)
+    ) {
+        return;
+    }
+
+    analyticsTradeLots = data.trade_lots || [];
+
+    analyticsTradeLotsPortfolioId = portfolioId;
+}
+
+
+function getAnalyticsTradePerformance(trade) {
+
+    if (analyticsTradePerformanceBasis === "entry") {
+
+        if (trade.type !== "BUY") {
+            return null;
+        }
+
+        const lot = analyticsTradeLots.find(
+            item =>
+                Number(item.buy_trade_id) ===
+                Number(trade.id)
+        );
+
+        if (!lot) {
+            return null;
+        }
+
+        return {
+            realized_pl: lot.realized_pl,
+            realized_pl_percent: lot.return_percent,
+            realized_r: lot.realized_r,
+            status: lot.status
+        };
+    }
+
+    if (trade.type !== "SELL") {
+        return null;
+    }
+
+    return {
+        realized_pl: trade.realized_pl,
+        realized_pl_percent: trade.realized_pl_percent,
+        realized_r: trade.realized_r,
+        status: null
+    };
+}
 
 function renderAnalyticsTrades(data) {
 
@@ -755,7 +881,7 @@ function renderAnalyticsTrades(data) {
 
         tbody.innerHTML = `
             <tr>
-                <td colspan="8">
+                <td colspan="11">
                     No transactions found.
                 </td>
             </tr>
@@ -765,6 +891,41 @@ function renderAnalyticsTrades(data) {
 
         for (const trade of trades) {
 
+            const performance =
+                getAnalyticsTradePerformance(trade);
+
+            const performancePL =
+                performance?.realized_pl ?? null;
+
+            const performancePercent =
+                performance?.realized_pl_percent ?? null;
+
+            const performanceR =
+                performance?.realized_r ?? null;
+
+            const performanceClass =
+                performancePL == null
+                    ? ""
+                    : performancePL > 0
+                        ? "positive"
+                        : performancePL < 0
+                            ? "negative"
+                            : "";
+
+            const lotStatus =
+                analyticsTradePerformanceBasis === "entry" &&
+                trade.type === "BUY" &&
+                performance?.status
+                    ? `
+                        <span class="trade-lot-status ${
+                            performance.status.toLowerCase()
+                        }">
+                            ${escapeAnalyticsHtml(
+                                performance.status
+                            )}
+                        </span>
+                      `
+                    : "";
             const split = trade.type === "SPLIT"
                 ? `${trade.split_numerator}:${trade.split_denominator}`
                 : "—";
@@ -795,6 +956,7 @@ function renderAnalyticsTrades(data) {
                 <td>
                     <span class="trade-type ${typeClass}">
                         ${escapeAnalyticsHtml(type)}
+                        ${lotStatus}
                     </span>
                 </td>
 
@@ -817,6 +979,7 @@ function renderAnalyticsTrades(data) {
                     )}
                 </td>
 
+                
                 <td class="numeric">
                     ${escapeAnalyticsHtml(
                         formatAnalyticsTradeMoney(
@@ -824,6 +987,33 @@ function renderAnalyticsTrades(data) {
                             data.currency
                         )
                     )}
+                </td>
+
+                <td class="numeric ${performanceClass}">
+                    ${escapeAnalyticsHtml(
+                        formatAnalyticsSignedMoney(
+                            performancePL,
+                            data.currency
+                        )
+                    )}
+                </td>
+
+                <td class="numeric ${performanceClass}">
+                    ${escapeAnalyticsHtml(
+                        formatAnalyticsSignedPercent(
+                            performancePercent
+                        )
+                    )}
+                </td>
+
+                <td class="numeric ${performanceClass}">
+                    ${
+                        performanceR == null
+                            ? "—"
+                            : escapeAnalyticsHtml(
+                                `${performanceR > 0 ? "+" : ""}${Number(performanceR).toFixed(2)}R`
+                            )
+                    }
                 </td>
 
                 <td>
@@ -890,6 +1080,12 @@ async function loadAnalyticsTrades() {
 
     try {
 
+        await ensureAnalyticsTradeLots();
+
+        if (requestId !== analyticsTradesRequestId) {
+            return;
+        }
+
         const data = await api("analytics_trades", {
             query: {
                 portfolio_id: analyticsPortfolioId,
@@ -904,6 +1100,8 @@ async function loadAnalyticsTrades() {
         if (requestId !== analyticsTradesRequestId) {
             return;
         }
+
+        analyticsCurrentTradesData = data;
 
         renderAnalyticsTrades(data);
 
@@ -920,7 +1118,7 @@ async function loadAnalyticsTrades() {
 
         tbody.innerHTML = `
             <tr>
-                <td colspan="8">
+                <td colspan="11">
                     Unable to load transactions.
                 </td>
             </tr>
@@ -1062,7 +1260,10 @@ document.getElementById("analyticsPortfolio")
     .addEventListener("change", async event => {
 
         analyticsPortfolioId = Number(event.target.value);
-        
+       
+        analyticsTradeLots = [];
+        analyticsTradeLotsPortfolioId = null;
+        analyticsCurrentTradesData = null; 
         analyticsTradesPage = 1;
 
         try {
@@ -1155,5 +1356,38 @@ document.getElementById("equityCurveMetric")
         }
 
     });
+
+const analyticsTradeBasisSelect =
+    document.getElementById(
+        "analyticsTradePerformanceBasis"
+    );
+
+// Restore the shared preference.
+analyticsTradeBasisSelect.value =
+    analyticsTradePerformanceBasis;
+
+
+// Update preference and redraw without another API request.
+analyticsTradeBasisSelect.addEventListener(
+    "change",
+    () => {
+
+        analyticsTradePerformanceBasis =
+            analyticsTradeBasisSelect.value === "exit"
+                ? "exit"
+                : "entry";
+
+        localStorage.setItem(
+            TRADE_PERFORMANCE_BASIS_KEY,
+            analyticsTradePerformanceBasis
+        );
+
+        if (analyticsCurrentTradesData) {
+            renderAnalyticsTrades(
+                analyticsCurrentTradesData
+            );
+        }
+    }
+);
 
 initializeAnalytics();

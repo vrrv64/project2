@@ -162,6 +162,20 @@
                     All BUY, SELL and SPLIT transactions
                 </p>
             </div>
+        
+            <div class="trade-performance-controls">
+                <label for="analyticsTradePerformanceBasis">
+                    Performance:
+                </label>
+        
+                <select
+                    id="analyticsTradePerformanceBasis"
+                    class="trade-performance-select"
+                >
+                    <option value="entry">Entry-level</option>
+                    <option value="exit">Exit-level</option>
+                </select>
+            </div>
         </div>
 
         <div class="analytics-trades-toolbar">
@@ -212,6 +226,9 @@
                         <th class="numeric">Quantity</th>
                         <th class="numeric">Price</th>
                         <th class="numeric">Fees</th>
+                        <th class="numeric">P/L</th>
+                        <th class="numeric">P/L%</th>
+                        <th class="numeric">R</th>
                         <th>Split</th>
                         <th>Notes</th>
                     </tr>
@@ -219,7 +236,7 @@
 
                 <tbody id="analyticsTradesBody">
                     <tr>
-                        <td colspan="8">
+                        <td colspan="11">
                             Select a portfolio to view trades.
                         </td>
                     </tr>

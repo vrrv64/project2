@@ -366,7 +366,7 @@ html[data-theme="dark"] .equity-curve-footnote {
     padding: 12px 10px;
     text-align: left;
     border-bottom: 1px solid #e5e7eb;
-    font-size: 13px;
+    font-size: 16px;
 }
 
 .analytics-trades-table th {
@@ -394,6 +394,7 @@ html[data-theme="dark"] .equity-curve-footnote {
     background: #f8fafc;
 }
 
+/*
 .analytics-trades-table .trade-type {
     font-weight: 600;
 }
@@ -405,6 +406,7 @@ html[data-theme="dark"] .equity-curve-footnote {
 .analytics-trades-table .trade-type-sell {
     color: #c0392b;
 }
+*/
 
 .analytics-trades-table .trade-type-split {
     color: #64748b;
@@ -493,5 +495,36 @@ html[data-theme="dark"] .analytics-trades-pagination {
         width: 100%;
         justify-content: space-between;
     }
+}
+
+
+/* Phase 3: performance columns in Analytics history */
+
+.analytics-trades-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 15px;
+    flex-wrap: wrap;
+}
+
+.analytics-trades-table {
+    min-width: 1050px;
+}
+
+.analytics-trades-table td.numeric {
+    white-space: nowrap;
+}
+
+.analytics-trades-table .positive {
+    color: var(--positive);
+}
+
+.analytics-trades-table .negative {
+    color: var(--negative);
+}
+
+.analytics-trades-table .trade-lot-status {
+    margin-left: 3px;
 }
 

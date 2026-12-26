@@ -1972,3 +1972,61 @@ html[data-theme="dark"] .danger-menu-item {
 
 }
 
+
+/* =========================================================
+   Trade performance attribution selector
+   ========================================================= */
+
+.trade-performance-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.trade-performance-controls label {
+    font-size: 13px;
+    white-space: nowrap;
+}
+
+.trade-performance-select {
+    min-width: 125px;
+    padding: 8px 10px;
+}
+
+.trade-lot-status {
+    display: inline-block;
+    margin-left: 5px;
+    padding: 2px 5px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    vertical-align: middle;
+}
+
+.trade-lot-status.open {
+    background: #e0f2fe;
+    color: #075985;
+}
+
+.trade-lot-status.closed {
+    background: #dcfce7;
+    color: #166534;
+}
+
+html[data-theme="dark"] .trade-lot-status.open {
+    background: #164e63;
+    color: #bae6fd;
+}
+
+html[data-theme="dark"] .trade-lot-status.closed {
+    background: #14532d;
+    color: #bbf7d0;
+}
+
+@media (max-width: 600px) {
+    .trade-performance-controls {
+        width: 100%;
+        justify-content: space-between;
+    }
+}
+

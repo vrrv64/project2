@@ -671,9 +671,24 @@
     </div>
 
     <section class="card">
+
         <div class="section-header">
             <h2>Transactions</h2>
-
+        
+            <div class="trade-performance-controls">
+                <label for="tradePerformanceBasis">
+                    Performance:
+                </label>
+        
+                <select
+                    id="tradePerformanceBasis"
+                    class="trade-performance-select"
+                >
+                    <option value="entry">Entry-level</option>
+                    <option value="exit">Exit-level</option>
+                </select>
+            </div>
+        
             <button
                 type="button"
                 id="openAddTransaction"

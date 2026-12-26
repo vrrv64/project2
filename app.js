@@ -20,6 +20,15 @@ let currentValuation = null;
 let holdingsView = "flat";
 
 let currentTradeLots = [];
+const TRADE_PERFORMANCE_BASIS_KEY =
+    "tradePerformanceBasis";
+
+let tradePerformanceBasis =
+    localStorage.getItem(
+        TRADE_PERFORMANCE_BASIS_KEY
+    ) === "exit"
+        ? "exit"
+        : "entry";
 let expandedHoldingSymbols = new Set();
 
 let groupConfig = null;
@@ -3308,6 +3317,47 @@ function renderPortfolio(
    Trades
    ========================================================= */
 
+
+function getTradePerformanceDisplay(trade) {
+
+    if (tradePerformanceBasis === "entry") {
+
+        // Entry-level performance belongs to the BUY row.
+        if (trade.type !== "BUY") {
+            return null;
+        }
+
+        const lot = currentTradeLots.find(
+            item =>
+                Number(item.buy_trade_id) ===
+                Number(trade.id)
+        );
+
+        if (!lot) {
+            return null;
+        }
+
+        return {
+            realized_pl: lot.realized_pl,
+            realized_pl_percent: lot.return_percent,
+            realized_r: lot.realized_r,
+            status: lot.status
+        };
+    }
+
+    // Exit-level performance belongs to the SELL row.
+    if (trade.type !== "SELL") {
+        return null;
+    }
+
+    return {
+        realized_pl: trade.realized_pl,
+        realized_pl_percent: trade.realized_pl_percent,
+        realized_r: trade.realized_r,
+        status: null
+    };
+}
+
 function renderTrades(
     trades
 ) {
@@ -3331,6 +3381,40 @@ function renderTrades(
     }
 
     for (const trade of trades) {
+
+        const performance =
+            getTradePerformanceDisplay(trade);
+
+        const performancePL =
+            performance?.realized_pl ?? null;
+
+        const performancePercent =
+            performance?.realized_pl_percent ?? null;
+
+        const performanceR =
+            performance?.realized_r ?? null;
+
+        const performanceClass =
+            performancePL == null
+                ? ""
+                : performancePL > 0
+                    ? "positive"
+                    : performancePL < 0
+                        ? "negative"
+                        : "";
+
+        const lotStatus =
+            tradePerformanceBasis === "entry" &&
+            trade.type === "BUY" &&
+            performance?.status
+                ? `
+                    <span class="trade-lot-status ${
+                        performance.status.toLowerCase()
+                    }">
+                        ${escapeHtml(performance.status)}
+                    </span>
+                  `
+                : "";
         const row =
             document.createElement("tr");
 
@@ -3349,6 +3433,7 @@ function renderTrades(
 
             <td>
                 ${escapeHtml(trade.type)}
+                ${lotStatus}
             </td>
 
             <td>
@@ -3381,36 +3466,33 @@ function renderTrades(
                 )}
             </td>
 
-            <td class=${trade.type === "SELL" && trade.realized_pl >= 0 ? "positive":"negative"}>
+            <td class="${performanceClass}">
                 ${
-                    trade.type === "SELL" &&
-                    trade.realized_pl != null
+                    performancePL != null
                         ? formatSignedMoney(
-                            trade.realized_pl,
+                            performancePL,
                             trade.currency
                         )
                         : ""
                 }
             </td>
-
-            <td class=${trade.type === "SELL" && trade.realized_pl >= 0 ? "positive":"negative"}>
+            
+            <td class="${performanceClass}">
                 ${
-                    trade.type === "SELL" &&
-                    trade.realized_pl_percent != null
+                    performancePercent != null
                         ? formatSignedPercent(
-                            trade.realized_pl_percent
+                            performancePercent
                         )
                         : ""
                 }
             </td>
-
-            <td>
+            
+            <td class="${performanceClass}">
                 ${
-                    trade.type === "SELL" &&
-                    trade.realized_r != null
+                    performanceR != null
                         ? (
-                            `${trade.realized_r > 0 ? "+" : ""}` +
-                            `${trade.realized_r.toFixed(2)}R`
+                            `${performanceR > 0 ? "+" : ""}` +
+                            `${performanceR.toFixed(2)}R`
                         )
                         : ""
                 }
@@ -5828,6 +5910,34 @@ document.getElementById("portfolioFeesForm")
             alert(error.message);
         }
     });
+
+const tradePerformanceBasisSelect =
+    document.getElementById(
+        "tradePerformanceBasis"
+    );
+
+// Restore saved preference.
+tradePerformanceBasisSelect.value =
+    tradePerformanceBasis;
+
+// Save and redraw when changed.
+tradePerformanceBasisSelect.addEventListener(
+    "change",
+    () => {
+
+        tradePerformanceBasis =
+            tradePerformanceBasisSelect.value === "exit"
+                ? "exit"
+                : "entry";
+
+        localStorage.setItem(
+            TRADE_PERFORMANCE_BASIS_KEY,
+            tradePerformanceBasis
+        );
+
+        renderTrades(currentTrades);
+    }
+);
 
 document.addEventListener(
     "DOMContentLoaded",
