@@ -7,7 +7,7 @@
     <title>Portfolio Analytics</title>
     <link rel="stylesheet" href="styles.css">
     <link rel="stylesheet" href="analytics.css">
-    <link rel="stylesheet" href="dygraph.min.css">
+    <link rel="stylesheet" href="lib/dygraph.min.css">
 </head>
 
 <body>
@@ -74,7 +74,7 @@
 
     </section>
 
-    
+
     <!-- =====================================================
          Equity / NAV Curve
          ===================================================== -->
@@ -148,11 +148,127 @@
         </p>
 
     </section>
+    
+    <!-- =====================================================
+         Complete Trade History
+         ===================================================== -->
+
+    <section class="card analytics-card analytics-trades-card">
+
+        <div class="analytics-trades-header">
+            <div>
+                <h2>Trade History</h2>
+                <p class="help">
+                    All BUY, SELL and SPLIT transactions
+                </p>
+            </div>
+        </div>
+
+        <div class="analytics-trades-toolbar">
+
+            <div class="analytics-trades-search">
+                <label for="analyticsTradeSearch">
+                    Search Symbol
+                </label>
+
+                <input
+                    type="search"
+                    id="analyticsTradeSearch"
+                    placeholder="Enter symbol..."
+                    maxlength="20"
+                    autocomplete="off"
+                >
+            </div>
+
+            <div class="analytics-trades-page-size">
+                <label for="analyticsTradePageSize">
+                    Rows per page
+                </label>
+
+                <select id="analyticsTradePageSize">
+                    <option value="10">10</option>
+                    <option value="25" selected>25</option>
+                    <option value="50">50</option>
+                    <option value="100">100</option>
+                </select>
+            </div>
+
+        </div>
+
+        <div
+            id="analyticsTradesMessage"
+            class="analytics-trades-message hidden"
+        ></div>
+
+        <div class="analytics-trades-table-wrapper">
+
+            <table class="analytics-trades-table">
+
+                <thead>
+                    <tr>
+                        <th>Date</th>
+                        <th>Symbol</th>
+                        <th>Type</th>
+                        <th class="numeric">Quantity</th>
+                        <th class="numeric">Price</th>
+                        <th class="numeric">Fees</th>
+                        <th>Split</th>
+                        <th>Notes</th>
+                    </tr>
+                </thead>
+
+                <tbody id="analyticsTradesBody">
+                    <tr>
+                        <td colspan="8">
+                            Select a portfolio to view trades.
+                        </td>
+                    </tr>
+                </tbody>
+
+            </table>
+
+        </div>
+
+        <div class="analytics-trades-pagination">
+
+            <span id="analyticsTradesStatus">
+                No transactions loaded.
+            </span>
+
+            <div class="analytics-trades-page-controls">
+
+                <button
+                    type="button"
+                    id="analyticsTradesPrevious"
+                    class="secondary-button"
+                    disabled
+                >
+                    ← Previous
+                </button>
+
+                <span id="analyticsTradesPageLabel">
+                    Page 0 of 0
+                </span>
+
+                <button
+                    type="button"
+                    id="analyticsTradesNext"
+                    class="secondary-button"
+                    disabled
+                >
+                    Next →
+                </button>
+
+            </div>
+
+        </div>
+
+    </section>
 
 </main>
 
-<script src="dygraph.min.js"></script>
-<script src="crosshair.js"></script>
+<script src="lib/dygraph.min.js"></script>
+<script src="lib/crosshair.js"></script>
 <script src="analytics.js"></script>
 
 </body>

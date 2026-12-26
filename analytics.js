@@ -7,6 +7,14 @@ let analyticsPortfolioId = null;
 let equityCurveGraph = null;
 let equityCurveData = null;
 
+// Analytics trade history state
+let analyticsTradesPage = 1;
+let analyticsTradesPageSize = 25;
+let analyticsTradesSymbol = "";
+let analyticsTradesTotalPages = 0;
+let analyticsTradesRequestId = 0;
+let analyticsTradesSearchTimer = null;
+
 async function api(action, options = {}) {
 
     let url = `${API}?action=${encodeURIComponent(action)}`;
@@ -669,6 +677,264 @@ async function loadEquityCurve() {
     }
 }
 
+
+/* ============================================================
+   Complete Analytics Trade History
+   ============================================================ */
+
+function escapeAnalyticsHtml(value) {
+    return String(value ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#039;");
+}
+
+
+function formatAnalyticsTradeMoney(value, currency) {
+
+    if (
+        value == null ||
+        !Number.isFinite(Number(value))
+    ) {
+        return "—";
+    }
+
+    try {
+        return new Intl.NumberFormat(
+            undefined,
+            {
+                style: "currency",
+                currency: currency || "INR",
+                maximumFractionDigits: 2
+            }
+        ).format(Number(value));
+
+    } catch (error) {
+        return Number(value).toFixed(2);
+    }
+}
+
+
+function renderAnalyticsTrades(data) {
+
+    const tbody = document.getElementById(
+        "analyticsTradesBody"
+    );
+
+    const status = document.getElementById(
+        "analyticsTradesStatus"
+    );
+
+    const pageLabel = document.getElementById(
+        "analyticsTradesPageLabel"
+    );
+
+    const previous = document.getElementById(
+        "analyticsTradesPrevious"
+    );
+
+    const next = document.getElementById(
+        "analyticsTradesNext"
+    );
+
+    const trades = data.trades || [];
+
+    const total = Number(data.total || 0);
+    const page = Number(data.page || 1);
+    const pageSize = Number(data.page_size || 25);
+
+    analyticsTradesPage = page;
+    analyticsTradesTotalPages =
+        Number(data.total_pages || 0);
+
+    tbody.innerHTML = "";
+
+    if (trades.length === 0) {
+
+        tbody.innerHTML = `
+            <tr>
+                <td colspan="8">
+                    No transactions found.
+                </td>
+            </tr>
+        `;
+
+    } else {
+
+        for (const trade of trades) {
+
+            const split = trade.type === "SPLIT"
+                ? `${trade.split_numerator}:${trade.split_denominator}`
+                : "—";
+
+            const type = String(trade.type || "").toUpperCase();
+
+            const typeClass = [
+                "BUY",
+                "SELL",
+                "SPLIT"
+            ].includes(type)
+                ? `trade-type-${type.toLowerCase()}`
+                : "";
+
+            const row = document.createElement("tr");
+
+            row.innerHTML = `
+                <td>
+                    ${escapeAnalyticsHtml(trade.trade_date)}
+                </td>
+
+                <td>
+                    <strong>
+                        ${escapeAnalyticsHtml(trade.symbol)}
+                    </strong>
+                </td>
+
+                <td>
+                    <span class="trade-type ${typeClass}">
+                        ${escapeAnalyticsHtml(type)}
+                    </span>
+                </td>
+
+                <td class="numeric">
+                    ${
+                        trade.quantity == null
+                            ? "—"
+                            : escapeAnalyticsHtml(
+                                formatNumber(trade.quantity)
+                            )
+                    }
+                </td>
+
+                <td class="numeric">
+                    ${escapeAnalyticsHtml(
+                        formatAnalyticsTradeMoney(
+                            trade.price,
+                            data.currency
+                        )
+                    )}
+                </td>
+
+                <td class="numeric">
+                    ${escapeAnalyticsHtml(
+                        formatAnalyticsTradeMoney(
+                            trade.fees || 0,
+                            data.currency
+                        )
+                    )}
+                </td>
+
+                <td>
+                    ${escapeAnalyticsHtml(split)}
+                </td>
+
+                <td title="${escapeAnalyticsHtml(trade.notes || "")}">
+                    ${escapeAnalyticsHtml(trade.notes || "—")}
+                </td>
+            `;
+
+            tbody.appendChild(row);
+        }
+    }
+
+    const start = total === 0
+        ? 0
+        : (page - 1) * pageSize + 1;
+
+    const end = Math.min(
+        page * pageSize,
+        total
+    );
+
+    status.textContent = total === 0
+        ? "No transactions found."
+        : `Showing ${start}–${end} of ${total} transactions`;
+
+    pageLabel.textContent =
+        `Page ${page} of ${analyticsTradesTotalPages}`;
+
+    previous.disabled =
+        page <= 1 || total === 0;
+
+    next.disabled =
+        page >= analyticsTradesTotalPages ||
+        total === 0;
+}
+
+
+async function loadAnalyticsTrades() {
+
+    if (!analyticsPortfolioId) {
+        return;
+    }
+
+    const requestId = ++analyticsTradesRequestId;
+
+    const tbody = document.getElementById(
+        "analyticsTradesBody"
+    );
+
+    const status = document.getElementById(
+        "analyticsTradesStatus"
+    );
+
+    const message = document.getElementById(
+        "analyticsTradesMessage"
+    );
+
+    message.classList.add("hidden");
+
+    status.textContent = "Loading transactions...";
+
+    try {
+
+        const data = await api("analytics_trades", {
+            query: {
+                portfolio_id: analyticsPortfolioId,
+                page: analyticsTradesPage,
+                page_size: analyticsTradesPageSize,
+                symbol: analyticsTradesSymbol
+            }
+        });
+
+        // Ignore outdated responses when the user changes
+        // the search term or navigates between pages quickly.
+        if (requestId !== analyticsTradesRequestId) {
+            return;
+        }
+
+        renderAnalyticsTrades(data);
+
+    } catch (error) {
+
+        if (requestId !== analyticsTradesRequestId) {
+            return;
+        }
+
+        console.error(
+            "Unable to load trade history:",
+            error
+        );
+
+        tbody.innerHTML = `
+            <tr>
+                <td colspan="8">
+                    Unable to load transactions.
+                </td>
+            </tr>
+        `;
+
+        status.textContent = "Trade history unavailable.";
+
+        message.textContent =
+            "Unable to load trade history: " + error.message;
+
+        message.classList.remove("hidden");
+    }
+}
+
 async function loadAnalytics() {
 
     const container =
@@ -699,7 +965,10 @@ async function loadAnalytics() {
         document.getElementById("analyticsSubtitle").textContent =
             `${portfolio?.name || "Portfolio"} · Completed trade performance`;
 
-        await loadEquityCurve();
+        await Promise.all([
+            loadEquityCurve(),
+            loadAnalyticsTrades()
+        ]);
 
     } catch (error) {
 
@@ -793,6 +1062,8 @@ document.getElementById("analyticsPortfolio")
     .addEventListener("change", async event => {
 
         analyticsPortfolioId = Number(event.target.value);
+        
+        analyticsTradesPage = 1;
 
         try {
             await api("update_settings", {
@@ -811,6 +1082,70 @@ document.getElementById("analyticsPortfolio")
 
 document.getElementById("refreshAnalytics")
     .addEventListener("click", loadAnalytics);
+
+
+// Trade history symbol search (debounced).
+document.getElementById("analyticsTradeSearch")
+    .addEventListener("input", event => {
+
+        clearTimeout(analyticsTradesSearchTimer);
+
+        analyticsTradesSearchTimer = setTimeout(
+            () => {
+
+                analyticsTradesSymbol =
+                    event.target.value.trim().toUpperCase();
+
+                analyticsTradesPage = 1;
+
+                loadAnalyticsTrades();
+
+            },
+            300
+        );
+    });
+
+
+// Trade history page size.
+document.getElementById("analyticsTradePageSize")
+    .addEventListener("change", event => {
+
+        analyticsTradesPageSize =
+            Number(event.target.value);
+
+        analyticsTradesPage = 1;
+
+        loadAnalyticsTrades();
+    });
+
+
+// Previous page.
+document.getElementById("analyticsTradesPrevious")
+    .addEventListener("click", () => {
+
+        if (analyticsTradesPage > 1) {
+
+            analyticsTradesPage--;
+
+            loadAnalyticsTrades();
+        }
+    });
+
+
+// Next page.
+document.getElementById("analyticsTradesNext")
+    .addEventListener("click", () => {
+
+        if (
+            analyticsTradesPage <
+            analyticsTradesTotalPages
+        ) {
+
+            analyticsTradesPage++;
+
+            loadAnalyticsTrades();
+        }
+    });
 
 document.getElementById("equityCurveMetric")
     .addEventListener("change", () => {

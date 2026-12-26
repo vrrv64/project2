@@ -146,7 +146,8 @@
     width: 100%;
     height: 480px;
     color: white;
-    background-image: url(./img/insidebottom_repeat.png);
+    /*background-image: url(./img/insidebottom_repeat.png);*/
+    background: rgba(31, 41, 55, 1);
     background-size: 100% auto;
     border-radius: 8px;
     border: 0.1px solid gray;
@@ -298,5 +299,199 @@ html[data-theme="dark"] .analytics-mode {
 
 html[data-theme="dark"] .equity-curve-footnote {
     color: #aeb8c5;
+}
+
+
+/* =========================================================
+   Analytics Trade History
+   ========================================================= */
+
+.analytics-trades-card {
+    min-height: 200px;
+}
+
+.analytics-trades-header {
+    margin-bottom: 20px;
+}
+
+.analytics-trades-header h2 {
+    margin: 0 0 5px;
+}
+
+.analytics-trades-header p {
+    margin: 0;
+}
+
+.analytics-trades-toolbar {
+    display: flex;
+    align-items: end;
+    justify-content: space-between;
+    gap: 15px;
+    margin-bottom: 18px;
+}
+
+.analytics-trades-search {
+    flex: 1;
+    max-width: 350px;
+}
+
+.analytics-trades-page-size {
+    width: 130px;
+}
+
+.analytics-trades-toolbar label {
+    display: block;
+    margin-bottom: 6px;
+    font-size: 13px;
+}
+
+.analytics-trades-toolbar input,
+.analytics-trades-toolbar select {
+    width: 100%;
+}
+
+.analytics-trades-table-wrapper {
+    width: 100%;
+    overflow-x: auto;
+}
+
+.analytics-trades-table {
+    width: 100%;
+    min-width: 760px;
+    border-collapse: collapse;
+}
+
+.analytics-trades-table th,
+.analytics-trades-table td {
+    padding: 12px 10px;
+    text-align: left;
+    border-bottom: 1px solid #e5e7eb;
+    font-size: 13px;
+}
+
+.analytics-trades-table th {
+    background: #f5f6f7;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.analytics-trades-table .numeric {
+    text-align: right;
+}
+
+.analytics-trades-table td.numeric {
+    font-variant-numeric: tabular-nums;
+}
+
+.analytics-trades-table td:nth-child(8) {
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.analytics-trades-table tbody tr:hover {
+    background: #f8fafc;
+}
+
+.analytics-trades-table .trade-type {
+    font-weight: 600;
+}
+
+.analytics-trades-table .trade-type-buy {
+    color: #16834b;
+}
+
+.analytics-trades-table .trade-type-sell {
+    color: #c0392b;
+}
+
+.analytics-trades-table .trade-type-split {
+    color: #64748b;
+}
+
+.analytics-trades-message {
+    padding: 15px;
+    margin-bottom: 15px;
+    background: #f8f9fa;
+    border-radius: 6px;
+    color: #666;
+    font-size: 13px;
+}
+
+.analytics-trades-pagination {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 15px;
+    flex-wrap: wrap;
+    margin-top: 18px;
+    font-size: 12px;
+    color: #777;
+}
+
+.analytics-trades-page-controls {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.analytics-trades-page-controls button {
+    white-space: nowrap;
+}
+
+.analytics-trades-page-controls button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+/* Dark theme */
+
+html[data-theme="dark"] .analytics-trades-table th {
+    background: #252d38;
+}
+
+html[data-theme="dark"] .analytics-trades-table th,
+html[data-theme="dark"] .analytics-trades-table td {
+    border-color: #3b4654;
+}
+
+html[data-theme="dark"] .analytics-trades-table tbody tr:hover {
+    background: #252d38;
+}
+
+html[data-theme="dark"] .analytics-trades-message {
+    background: #252d38;
+    color: #aeb8c5;
+}
+
+html[data-theme="dark"] .analytics-trades-pagination {
+    color: #aeb8c5;
+}
+
+/* Responsive */
+
+@media (max-width: 600px) {
+
+    .analytics-trades-toolbar {
+        align-items: stretch;
+        flex-direction: column;
+    }
+
+    .analytics-trades-search,
+    .analytics-trades-page-size {
+        width: 100%;
+        max-width: none;
+    }
+
+    .analytics-trades-pagination {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+
+    .analytics-trades-page-controls {
+        width: 100%;
+        justify-content: space-between;
+    }
 }
 
