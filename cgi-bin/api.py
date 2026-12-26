@@ -2497,6 +2497,113 @@ def get_trades(db, portfolio_id):
     return trades
 
 
+def add_exit_performance_fields(
+    db,
+    portfolio_id,
+    item,
+    normalized_r_configs
+):
+    """
+    Add the existing SELL-level realized performance fields
+    to an individual transaction dictionary.
+
+    This preserves the existing accounting and R calculations.
+    """
+
+    item["realized_pl"] = None
+    item["realized_pl_percent"] = None
+    item["realized_r"] = None
+
+    if item["type"] != "SELL":
+        return item
+
+    allocation = db.execute("""
+        SELECT
+            COUNT(sa.id) AS allocation_count,
+
+            COALESCE(
+                SUM(sa.cost_basis),
+                0
+            ) AS allocated_cost_basis
+
+        FROM trades s
+
+        LEFT JOIN sale_allocations sa
+            ON sa.sell_trade_id = s.id
+
+        WHERE s.id = ?
+          AND s.portfolio_id = ?
+          AND s.type = 'SELL'
+    """, (
+        item["id"],
+        portfolio_id
+    )).fetchone()
+
+    risk_rows = db.execute("""
+        SELECT buy_trade_id, quantity
+        FROM sale_allocations
+        WHERE sell_trade_id = ?
+    """, (item["id"],)).fetchall()
+
+    initial_risk = 0.0
+    has_valid_risk = bool(risk_rows)
+
+    for risk_row in risk_rows:
+
+        config = normalized_r_configs.get(
+            risk_row["buy_trade_id"]
+        )
+
+        if (
+            not config
+            or not config.get(
+                "risk_configuration_valid",
+                False
+            )
+        ):
+            has_valid_risk = False
+            break
+
+        risk_per_share = float(
+            config["initial_risk_per_share"]
+        )
+
+        if risk_per_share <= EPSILON:
+            has_valid_risk = False
+            break
+
+        initial_risk += (
+            float(risk_row["quantity"])
+            * risk_per_share
+        )
+
+    realized_pl = calculate_sell_realized_pl(
+        db,
+        item["id"]
+    )
+
+    cost_basis = float(
+        allocation["allocated_cost_basis"]
+    )
+
+    item["realized_pl"] = realized_pl
+
+    if cost_basis > EPSILON:
+        item["realized_pl_percent"] = (
+            realized_pl / cost_basis * 100.0
+        )
+
+    if (
+        allocation["allocation_count"] > 0
+        and has_valid_risk
+        and initial_risk > EPSILON
+    ):
+        item["realized_r"] = (
+            realized_pl / initial_risk
+        )
+
+    return item
+
 def get_analytics_trades(db, data):
     """
     Paginated transaction history for Portfolio Analytics.
@@ -2593,9 +2700,25 @@ def get_analytics_trades(db, data):
 
     trades = []
 
+    # Existing fee-exclusive R configurations used by
+    # the current SELL-level performance calculation.
+    normalized_r_configs = get_normalized_trade_r_configs(
+        db,
+        portfolio_id
+    )
+
     for row in rows:
+
         item = dict(row)
         item["currency"] = portfolio["currency"]
+
+        add_exit_performance_fields(
+            db,
+            portfolio_id,
+            item,
+            normalized_r_configs
+        )
+
         trades.append(item)
 
     return {
