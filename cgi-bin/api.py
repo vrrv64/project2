@@ -2345,7 +2345,6 @@ def get_holding_trades(db, portfolio_id, symbol):
 # Transaction history
 # ------------------------------------------------------------
 
-
 def get_trades(db, portfolio_id):
     portfolio = get_portfolio(db, portfolio_id)
 
@@ -2497,6 +2496,117 @@ def get_trades(db, portfolio_id):
 
     return trades
 
+
+def get_analytics_trades(db, data):
+    """
+    Paginated transaction history for Portfolio Analytics.
+
+    This endpoint deliberately returns raw transactions rather
+    than recalculating realized performance. The main dashboard
+    remains responsible for its existing trade-level performance
+    presentation.
+    """
+
+    portfolio_id = as_positive_int(
+        required(data, "portfolio_id"),
+        "portfolio_id"
+    )
+
+    portfolio = get_portfolio(db, portfolio_id)
+
+    page = as_positive_int(
+        data.get("page", 1),
+        "page"
+    )
+
+    page_size = as_positive_int(
+        data.get("page_size", 25),
+        "page_size"
+    )
+
+    # Prevent excessively large requests.
+    page_size = min(page_size, 100)
+
+    symbol = str(data.get("symbol", "") or "").strip().upper()
+
+    # Partial symbol searches are supported, but SQL wildcard
+    # characters and other unexpected characters are rejected.
+    if (
+        len(symbol) > 20
+        or not re.fullmatch(r"[A-Z0-9.\-]*", symbol)
+    ):
+        error("Invalid symbol search.")
+
+    where = "WHERE portfolio_id = ?"
+    params = [portfolio_id]
+
+    if symbol:
+        where += " AND symbol LIKE ? COLLATE NOCASE"
+        params.append(f"%{symbol}%")
+
+    total = db.execute(
+        f"""
+        SELECT COUNT(*)
+        FROM trades
+        {where}
+        """,
+        params
+    ).fetchone()[0]
+
+    total_pages = (
+        math.ceil(total / page_size)
+        if total
+        else 0
+    )
+
+    # Keep the requested page within the valid range.
+    if total_pages:
+        page = min(page, total_pages)
+    else:
+        page = 1
+
+    offset = (page - 1) * page_size
+
+    rows = db.execute(
+        f"""
+        SELECT
+            id,
+            portfolio_id,
+            trade_date,
+            symbol,
+            type,
+            quantity,
+            price,
+            fees,
+            split_numerator,
+            split_denominator,
+            notes,
+            tags,
+            created_at
+        FROM trades
+        {where}
+        ORDER BY trade_date DESC, id DESC
+        LIMIT ? OFFSET ?
+        """,
+        params + [page_size, offset]
+    ).fetchall()
+
+    trades = []
+
+    for row in rows:
+        item = dict(row)
+        item["currency"] = portfolio["currency"]
+        trades.append(item)
+
+    return {
+        "portfolio_id": portfolio_id,
+        "currency": portfolio["currency"],
+        "trades": trades,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages
+    }
 
 # ------------------------------------------------------------
 # Reporting-ready FIFO allocation endpoint
@@ -4946,6 +5056,13 @@ def main():
                     symbol
                 )
             }
+
+        elif action == "analytics_trades":
+
+            result = get_analytics_trades(
+                db,
+                request
+            )
 
         elif action == "create_trade":
             result = create_trade(db, request)
