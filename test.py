@@ -4,6 +4,10 @@ import pandas as pd
 
 from pathlib import Path
 
+import uuid
+
+from PyQt5.QtCore import QSettings
+
 from PyQt5.QtCore import Qt, QDate
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
@@ -28,6 +32,8 @@ from PyQt5.QtWidgets import (
     QDoubleSpinBox,
     QLineEdit,
     QFileDialog,
+    QComboBox,
+    QInputDialog,
 )
 
 from util import calculate_trade_return
@@ -37,9 +43,13 @@ from portfolio import (
     STATE_FILE,
     build_portfolio,
     calculate_quantity,
+    calculate_quantity_from_position_size,
     calculate_roe,
+    calculate_position_size,
     save_state,
     load_state,
+    save_backtest_index,
+    load_backtest_index,
 )
 
 # --------------------------------------------------
@@ -207,19 +217,23 @@ class PositionDialog(QDialog):
         super().__init__(parent)
 
         self.setWindowTitle(f"Position Size - {stock}")
-        self.setMinimumWidth(350)
+        self.setMinimumWidth(440)
 
         self.entry_price = float(entry_price)
         self.initial_stop = float(initial_stop)
         self.trading_capital = float(trading_capital)
 
+        self._updating = False
+        self.last_source = "quantity"
+
         layout = QVBoxLayout(self)
         form = QFormLayout()
 
         self.roe_input = QLineEdit()
-        self.roe_input.setPlaceholderText(
-            "Optional, e.g. 1.0"
-        )
+        self.roe_input.setPlaceholderText("e.g. 1.0")
+
+        self.position_size_input = QLineEdit()
+        self.position_size_input.setPlaceholderText("e.g. 10.0")
 
         self.quantity_input = QDoubleSpinBox()
         self.quantity_input.setDecimals(0)
@@ -227,28 +241,25 @@ class PositionDialog(QDialog):
         self.quantity_input.setValue(100)
         self.quantity_input.setSingleStep(1)
 
-        self.risk_info = QLabel()
-
-        stop_pct = (
-            (self.entry_price - self.initial_stop)
-            / self.entry_price * 100
-        )
-
-        self.risk_info.setText(
-            f"Entry: {self.entry_price:.4f} | "
-            f"Stop: {self.initial_stop:.4f} | "
-            f"Stop distance: {stop_pct:.2f}%"
-        )
+        self.info_label = QLabel()
+        self.info_label.setWordWrap(True)
 
         form.addRow("Risk on Equity (%):", self.roe_input)
+        form.addRow("Position Size (%):", self.position_size_input)
         form.addRow("Quantity:", self.quantity_input)
 
-        layout.addWidget(self.risk_info)
         layout.addLayout(form)
+        layout.addWidget(self.info_label)
 
-        self.roe_input.textChanged.connect(
-            self.on_roe_changed
+        self.roe_input.textChanged.connect(self.on_roe_changed)
+        self.position_size_input.textChanged.connect(
+            self.on_position_size_changed
         )
+        self.quantity_input.valueChanged.connect(
+            self.on_quantity_changed
+        )
+
+        self.update_info()
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.Ok |
@@ -260,19 +271,45 @@ class PositionDialog(QDialog):
 
         layout.addWidget(buttons)
 
-    def on_roe_changed(self, text):
+    def valid_number(self, text):
 
         text = text.strip()
 
         if not text:
-            return
+            return None
 
         try:
-            roe = float(text)
+            value = float(text)
+            return value if value > 0 else None
+        except ValueError:
+            return None
 
-            if roe <= 0:
-                return
+    def set_quantity(self, quantity):
 
+        self._updating = True
+
+        if quantity >= 1:
+            self.quantity_input.setValue(quantity)
+
+        self._updating = False
+
+        self.update_info()
+
+    def on_roe_changed(self, text):
+
+        if self._updating:
+            return
+
+        roe = self.valid_number(text)
+
+        if roe is None:
+            self.last_source = "quantity"
+            self.update_info()
+            return
+
+        self.last_source = "roe"
+
+        try:
             quantity = calculate_quantity(
                 roe,
                 self.trading_capital,
@@ -280,42 +317,145 @@ class PositionDialog(QDialog):
                 self.initial_stop
             )
 
-            if quantity >= 1:
-                self.quantity_input.setValue(quantity)
+            self.set_quantity(quantity)
 
-        except (ValueError, ZeroDivisionError):
+            self._updating = True
+            self.position_size_input.setText(
+                f'{calculate_position_size(quantity,self.trading_capital,self.entry_price):.4f}'
+            )
+            self._updating = False
+
+        except ValueError:
             pass
+
+    def on_position_size_changed(self, text):
+
+        if self._updating:
+            return
+
+        position_size = self.valid_number(text)
+
+        if position_size is None:
+            self.last_source = "quantity"
+            self.update_info()
+            return
+
+        self.last_source = "position_size"
+
+        try:
+            quantity = calculate_quantity_from_position_size(
+                position_size,
+                self.trading_capital,
+                self.entry_price
+            )
+
+            self.set_quantity(quantity)
+
+            self._updating = True
+            self.roe_input.setText(
+                f'{calculate_roe(quantity,self.trading_capital,self.entry_price,self.initial_stop):.4f}'
+            )
+            self._updating = False
+
+        except ValueError:
+            pass
+
+    def on_quantity_changed(self, value):
+
+        if self._updating:
+            return
+
+        self.last_source = "quantity"
+
+        self._updating = True
+
+        quantity = int(value)
+
+        roe = calculate_roe(
+            quantity,
+            self.trading_capital,
+            self.entry_price,
+            self.initial_stop
+        )
+
+        position_size = calculate_position_size(
+            quantity,
+            self.trading_capital,
+            self.entry_price
+        )
+
+        self.roe_input.setText(f"{roe:.4f}")
+        self.position_size_input.setText(
+            f"{position_size:.4f}"
+        )
+
+        self._updating = False
+
+        self.update_info()
+
+    def update_info(self):
+
+        quantity = int(self.quantity_input.value())
+
+        stop_distance = (
+            (self.entry_price - self.initial_stop)
+            / self.entry_price * 100
+        )
+
+        position_value = quantity * self.entry_price
+
+        total_risk = quantity * (
+            self.entry_price - self.initial_stop
+        )
+
+        actual_roe = calculate_roe(
+            quantity,
+            self.trading_capital,
+            self.entry_price,
+            self.initial_stop
+        )
+
+        actual_size = calculate_position_size(
+            quantity,
+            self.trading_capital,
+            self.entry_price
+        )
+
+        self.info_label.setText(
+            f"Entry: {self.entry_price:.4f}\n"
+            f"Initial Stop: {self.initial_stop:.4f}\n"
+            f"Stop Distance: {stop_distance:.2f}%\n"
+            f"Total Position Value: {position_value:,.2f}\n"
+            f"Total Position Risk: {total_risk:,.2f}\n"
+            f"Actual Risk on Equity: {actual_roe:.2f}%\n"
+            f"Position Size: {actual_size:.2f}%"
+        )
 
     def get_values(self):
 
-        quantity = int(
-            self.quantity_input.value()
+        quantity = int(self.quantity_input.value())
+
+        if quantity <= 0:
+            raise ValueError("Quantity must be positive.")
+
+        roe = calculate_roe(
+            quantity,
+            self.trading_capital,
+            self.entry_price,
+            self.initial_stop
         )
 
-        roe_text = self.roe_input.text().strip()
-
-        if roe_text:
-            roe = float(roe_text)
-
-            if roe <= 0:
-                raise ValueError("ROE must be positive.")
-
-            roe_source = "manual"
-
-        else:
-            roe = calculate_roe(
-                quantity,
-                self.trading_capital,
-                self.entry_price,
-                self.initial_stop
-            )
-
-            roe_source = "calculated"
+        position_size = calculate_position_size(
+            quantity,
+            self.trading_capital,
+            self.entry_price
+        )
 
         return {
             "quantity": quantity,
             "roe": roe,
-            "roe_source": roe_source
+            "roe_source": self.last_source,
+            "position_size_pct": position_size
         }
 
 class StockBacktestUI(QMainWindow):
@@ -359,18 +499,84 @@ class StockBacktestUI(QMainWindow):
             .reset_index(drop=True)
         )
 
-        
         self.added_stocks = {}
         self.all_events = []
         
         self.initial_capital = DEFAULT_CAPITAL
+        self.current_date = self.candidates["Entry date"].min()
+        
+        self.backtest_directory = Path("backtests")
+        self.backtest_directory.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+        
+        self.index_file = self.backtest_directory / "index.json"
+        
+        self.backtest_index = load_backtest_index(
+            self.index_file
+        )
+        
+        self.active_backtest_id = (
+            self.backtest_index.get("active_id")
+        )
+        
+        self.backtest_description = ""
+        
         self.state_file = STATE_FILE
         
-        first_date = self.candidates["Entry date"].min()
-        self.current_date = first_date
+        # Migrate existing default state into a managed project.
+        if not self.backtest_index["backtests"]:
         
-        self.load_saved_state()
+            legacy_file = Path(STATE_FILE)
         
+            if legacy_file.exists():
+        
+                self.active_backtest_id = str(uuid.uuid4())
+        
+                self.backtest_index["backtests"].append({
+                    "id": self.active_backtest_id,
+                    "name": "Existing Backtest",
+                    "description": "Migrated from Version 2",
+                    "file": str(
+                        self.backtest_directory /
+                        f"{self.active_backtest_id}.json"
+                    )
+                })
+        
+                state = load_state(legacy_file)
+        
+                self.state_file = (
+                    self.backtest_directory /
+                    f"{self.active_backtest_id}.json"
+                )
+                save_state(
+                    self.state_file,
+                    state["initial_capital"],
+                    state.get("current_date", str(
+                        self.current_date.date()
+                    )),
+                    state["added_stocks"],
+                    state["all_events"],
+                    state.get("description", "")
+                )
+        
+            else:
+                self.create_initial_backtest()
+        
+        else:
+        
+            if not self.active_backtest_id:
+                self.active_backtest_id = (
+                    self.backtest_index["backtests"][0]["id"]
+                )
+        
+            self.switch_backtest(
+                self.active_backtest_id,
+                save_current=False
+            )
+        
+        self.save_backtest_registry()
         self.init_ui()
        
         self.capital_input.blockSignals(True) 
@@ -381,6 +587,286 @@ class StockBacktestUI(QMainWindow):
         self.refresh_added_stocks()
         self.refresh_events()
         self.refresh_portfolio()
+
+        self.settings = QSettings(
+            "StockBacktest",
+            "PortfolioManager"
+        )
+        
+        geometry = self.settings.value("geometry")
+        
+        if geometry:
+            self.restoreGeometry(geometry)
+        
+        window_state = self.settings.value("window_state")
+        
+        if window_state:
+            self.restoreState(window_state)
+        
+        splitter_state = self.settings.value("splitter_state")
+        
+        if splitter_state:
+            self.splitter.restoreState(splitter_state)
+        
+        selected_tab = self.settings.value("selected_tab", 0)
+        
+        self.tabs.setCurrentIndex(int(selected_tab))
+
+    def closeEvent(self, event):
+
+        self.save_current_state()
+    
+        self.settings.setValue(
+            "geometry",
+            self.saveGeometry()
+        )
+    
+        self.settings.setValue(
+            "window_state",
+            self.saveState()
+        )
+    
+        self.settings.setValue(
+            "splitter_state",
+            self.splitter.saveState()
+        )
+    
+        self.settings.setValue(
+            "selected_tab",
+            self.tabs.currentIndex()
+        )
+    
+        event.accept()
+
+    def save_backtest_registry(self):
+
+        self.backtest_index["active_id"] = (
+            self.active_backtest_id
+        )
+    
+        save_backtest_index(
+            self.index_file,
+            self.backtest_index["backtests"],
+            self.active_backtest_id
+        )
+    
+    def create_initial_backtest(self):
+    
+        backtest_id = str(uuid.uuid4())
+    
+        filename = (
+            self.backtest_directory /
+            f"{backtest_id}.json"
+        )
+    
+        self.active_backtest_id = backtest_id
+        self.state_file = filename
+    
+        self.backtest_index["backtests"].append({
+            "id": backtest_id,
+            "name": "My First Backtest",
+            "description": "",
+            "file": str(filename)
+        })
+    
+        self.save_current_state()
+    
+    
+    def create_backtest(self):
+    
+        name, ok = QInputDialog.getText(
+            self,
+            "New Backtest",
+            "Backtest name:"
+        )
+    
+        if not ok or not name.strip():
+            return
+    
+        description, ok = QInputDialog.getMultiLineText(
+            self,
+            "Backtest Description",
+            "Description:"
+        )
+    
+        if not ok:
+            return
+    
+        self.save_current_state()
+    
+        backtest_id = str(uuid.uuid4())
+    
+        filename = (
+            self.backtest_directory /
+            f"{backtest_id}.json"
+        )
+    
+        self.backtest_index["backtests"].append({
+            "id": backtest_id,
+            "name": name.strip(),
+            "description": description,
+            "file": str(filename)
+        })
+    
+        self.switch_backtest(
+            backtest_id,
+            save_current=False
+        )
+    
+    
+    def switch_backtest(self, backtest_id, save_current=True):
+    
+        if save_current and self.active_backtest_id:
+            self.save_current_state()
+    
+        record = next(
+            (
+                item for item in self.backtest_index["backtests"]
+                if item["id"] == backtest_id
+            ),
+            None
+        )
+    
+        if record is None:
+            return
+    
+        self.active_backtest_id = backtest_id
+        self.state_file = record["file"]
+    
+        self.added_stocks = {}
+        self.all_events = []
+    
+        self.initial_capital = DEFAULT_CAPITAL
+        self.backtest_description = record.get(
+            "description", ""
+        )
+    
+        self.current_date = self.candidates[
+            "Entry date"
+        ].min()
+    
+        if Path(self.state_file).exists():
+    
+            state = load_state(self.state_file)
+    
+            self.initial_capital = float(
+                state["initial_capital"]
+            )
+    
+            self.current_date = pd.Timestamp(
+                state["current_date"]
+            )
+    
+            self.added_stocks = state["added_stocks"]
+            self.all_events = state["all_events"]
+    
+            self.backtest_description = state.get(
+                "description",
+                self.backtest_description
+            )
+    
+        self.sort_events()
+    
+        if hasattr(self, "capital_input"):
+    
+            self.capital_input.blockSignals(True)
+            self.capital_input.setValue(
+                self.initial_capital
+            )
+            self.capital_input.blockSignals(False)
+    
+            qdate = QDate(
+                self.current_date.year,
+                self.current_date.month,
+                self.current_date.day
+            )
+    
+            self.date_picker.blockSignals(True)
+            self.date_picker.setDate(qdate)
+            self.date_picker.blockSignals(False)
+    
+            self.refresh_added_stocks()
+            self.refresh_events()
+            self.refresh_portfolio()
+    
+        self.save_backtest_registry()
+        self.refresh_backtest_selector()
+    
+    
+    def refresh_backtest_selector(self):
+    
+        if not hasattr(self, "backtest_combo"):
+            return
+    
+        self.backtest_combo.blockSignals(True)
+    
+        self.backtest_combo.clear()
+    
+        for record in self.backtest_index["backtests"]:
+    
+            self.backtest_combo.addItem(
+                record["name"],
+                record["id"]
+            )
+    
+        index = self.backtest_combo.findData(
+            self.active_backtest_id
+        )
+    
+        if index >= 0:
+            self.backtest_combo.setCurrentIndex(index)
+    
+        self.backtest_combo.blockSignals(False)
+    
+    
+    def on_backtest_changed(self, index):
+    
+        if index < 0:
+            return
+    
+        backtest_id = self.backtest_combo.itemData(index)
+    
+        if backtest_id == self.active_backtest_id:
+            return
+    
+        self.switch_backtest(backtest_id)
+    
+    
+    def rename_backtest(self):
+    
+        record = next(
+            item for item in self.backtest_index["backtests"]
+            if item["id"] == self.active_backtest_id
+        )
+    
+        name, ok = QInputDialog.getText(
+            self,
+            "Rename Backtest",
+            "Name:",
+            text=record["name"]
+        )
+    
+        if not ok or not name.strip():
+            return
+    
+        description, ok = QInputDialog.getMultiLineText(
+            self,
+            "Backtest Description",
+            "Description:",
+            record.get("description", "")
+        )
+    
+        if not ok:
+            return
+    
+        record["name"] = name.strip()
+        record["description"] = description
+    
+        self.backtest_description = description
+    
+        self.save_current_state()
+        self.save_backtest_registry()
+        self.refresh_backtest_selector()
 
     # --------------------------------------------------
     # Build UI
@@ -398,7 +884,34 @@ class StockBacktestUI(QMainWindow):
         # ------------------------------------------
     
         settings_layout = QHBoxLayout()
-    
+   
+        settings_layout.addWidget(
+            QLabel("Backtest:")
+        )
+        
+        self.backtest_combo = QComboBox()
+        
+        self.backtest_combo.currentIndexChanged.connect(
+            self.on_backtest_changed
+        )
+        
+        settings_layout.addWidget(self.backtest_combo)
+        
+        new_backtest_button = QPushButton("New")
+        new_backtest_button.clicked.connect(
+            self.create_backtest
+        )
+        
+        rename_backtest_button = QPushButton("Rename / Description")
+        rename_backtest_button.clicked.connect(
+            self.rename_backtest
+        )
+        
+        settings_layout.addWidget(new_backtest_button)
+        settings_layout.addWidget(rename_backtest_button)
+        
+        self.refresh_backtest_selector() 
+
         settings_layout.addWidget(
             QLabel("Initial Capital:")
         )
@@ -414,14 +927,6 @@ class StockBacktestUI(QMainWindow):
     
         settings_layout.addWidget(self.capital_input)
     
-        save_button = QPushButton("Save State")
-        save_button.clicked.connect(self.save_state_as)
-    
-        load_button = QPushButton("Load State")
-        load_button.clicked.connect(self.load_state_from_file)
-    
-        settings_layout.addWidget(save_button)
-        settings_layout.addWidget(load_button)
         settings_layout.addStretch()
     
         main_layout.addLayout(settings_layout)
@@ -494,7 +999,8 @@ class StockBacktestUI(QMainWindow):
     
         timeline_layout.addLayout(date_layout)
     
-        splitter = QSplitter(Qt.Vertical)
+        self.splitter = QSplitter(Qt.Vertical)
+        splitter = self.splitter
     
         # Candidate stocks
         candidate_widget = QWidget()
@@ -594,7 +1100,7 @@ class StockBacktestUI(QMainWindow):
         holdings_layout = QVBoxLayout(holdings_widget)
     
         self.holdings_table = QTableWidget()
-        self.holdings_table.setColumnCount(13)
+        self.holdings_table.setColumnCount(14)
     
         self.holdings_table.setHorizontalHeaderLabels([
             "Stock",
@@ -602,6 +1108,7 @@ class StockBacktestUI(QMainWindow):
             "Entry Price",
             "Quantity",
             "ROE %",
+            "Position Size %",
             "Last Price",
             "P/L",
             "P/L %",
@@ -626,7 +1133,7 @@ class StockBacktestUI(QMainWindow):
         trades_layout = QVBoxLayout(trades_widget)
     
         self.trade_table = QTableWidget()
-        self.trade_table.setColumnCount(9)
+        self.trade_table.setColumnCount(11)
     
         self.trade_table.setHorizontalHeaderLabels([
             "Date",
@@ -635,9 +1142,11 @@ class StockBacktestUI(QMainWindow):
             "Price",
             "Quantity",
             "ROE %",
+            "Position Size %",
             "Amount",
             "Realized P/L",
-            "R"
+            "R",
+            "Portfolio Heat"
         ])
     
         self.configure_table(self.trade_table)
@@ -645,7 +1154,31 @@ class StockBacktestUI(QMainWindow):
         trades_layout.addWidget(self.trade_table)
     
         self.tabs.addTab(trades_widget, "Trade History")
-    
+   
+        # ------------------------------------------
+        # Analytics tab
+        # ------------------------------------------
+        
+        analytics_widget = QWidget()
+        analytics_layout = QVBoxLayout(analytics_widget)
+        
+        self.analytics_table = QTableWidget()
+        self.analytics_table.setColumnCount(2)
+        
+        self.analytics_table.setHorizontalHeaderLabels([
+            "Metric",
+            "Value"
+        ])
+        
+        self.configure_table(self.analytics_table)
+        
+        analytics_layout.addWidget(self.analytics_table)
+        
+        self.tabs.addTab(
+            analytics_widget,
+            "Analytics"
+        )
+ 
         main_layout.addWidget(self.tabs)
     
     def load_saved_state(self):
@@ -679,19 +1212,31 @@ class StockBacktestUI(QMainWindow):
                 f"Could not restore saved state:\n{e}"
             )
     
-    
     def save_current_state(self):
-    
+
         try:
             save_state(
                 self.state_file,
                 self.initial_capital,
                 self.current_date.strftime("%Y-%m-%d"),
                 self.added_stocks,
-                self.all_events
+                self.all_events,
+                self.backtest_description
             )
     
+            if hasattr(self, "backtest_index"):
+    
+                for record in self.backtest_index["backtests"]:
+    
+                    if record["id"] == self.active_backtest_id:
+                        record["description"] = (
+                            self.backtest_description
+                        )
+    
+                self.save_backtest_registry()
+    
         except Exception as e:
+    
             QMessageBox.warning(
                 self,
                 "Save Error",
@@ -768,19 +1313,24 @@ class StockBacktestUI(QMainWindow):
         # ------------------------------------------
         # Holdings
         # ------------------------------------------
-    
+        
         holdings = portfolio["holdings"]
-    
+        
         self.holdings_table.setRowCount(len(holdings))
-    
+        
         for row, h in enumerate(holdings):
-    
+        
             values = [
                 h["ticker"],
                 h["entry_date"],
                 f'{h["entry_price"]:,.2f}',
                 h["quantity"],
                 f'{h["roe"]:.2f}%' if h["roe"] is not None else "-",
+                (
+                    f'{h["position_size_pct"]:.2f}%'
+                    if h.get("position_size_pct") is not None
+                    else "-"
+                ),
                 f'{h["last_price"]:,.2f}',
                 f'{h["pnl"]:,.2f}',
                 f'{h["pnl_pct"]:.2f}%',
@@ -790,49 +1340,55 @@ class StockBacktestUI(QMainWindow):
                 f'{h["current_risk"]:,.2f}',
                 f'{h["position_risk"]:,.2f}'
             ]
-    
+        
             for col, value in enumerate(values):
-    
+        
                 self.set_table_value(
                     self.holdings_table,
                     row,
                     col,
                     value,
-                    negative_red=(col in [6, 7, 11, 12])
+                    negative_red=(col in [7, 8, 12, 13])
                 )
-    
+        
         # ------------------------------------------
-        # Trade history
+        # Trade History
         # ------------------------------------------
-    
+        
         trades = []
-    
+        
         for trade in portfolio["buy_trades"]:
-    
+        
             trades.append({
                 **trade,
                 "type": "BUY",
                 "realized_pnl": None,
                 "r": None
             })
-    
+        
         for trade in portfolio["sell_trades"]:
-    
+        
             trades.append({
                 **trade,
                 "type": "SELL"
             })
-    
+        
+        # Latest trades first.
         trades.sort(
-            key=lambda t: (t["date"], 0 if t["type"] == "BUY" else 1)
+            key=lambda t: (
+                t["date"],
+                t.get("execution_sequence", 0)
+            ),
+            reverse=True
         )
-    
+        
         self.trade_table.setRowCount(len(trades))
-    
+        
         for row, trade in enumerate(trades):
-    
+        
             roe = trade.get("roe")
-    
+            position_size = trade.get("position_size_pct")
+        
             values = [
                 trade["date"],
                 trade["type"],
@@ -840,6 +1396,10 @@ class StockBacktestUI(QMainWindow):
                 f'{trade["price"]:,.2f}',
                 trade["quantity"],
                 f'{roe:.2f}%' if roe is not None else "-",
+                (
+                    f'{position_size:.2f}%'
+                    if position_size is not None else "-"
+                ),
                 f'{trade["amount"]:,.2f}',
                 (
                     f'{trade["realized_pnl"]:,.2f}'
@@ -848,27 +1408,67 @@ class StockBacktestUI(QMainWindow):
                 (
                     f'{trade["r"]:.2f}R'
                     if trade["r"] is not None else "-"
+                ),
+                (
+                    f'{trade.get("portfolio_heat", 0):,.2f} '
+                    f'({trade.get("portfolio_heat_pct", 0):.2f}%)'
                 )
             ]
-    
+        
             for col, value in enumerate(values):
-    
+        
                 self.set_table_value(
                     self.trade_table,
                     row,
                     col,
                     value,
-                    negative_red=(col == 7)
+                    negative_red=(col in [8, 10])
                 )
-    
-    
+        
+        # ------------------------------------------
+        # Analytics
+        # ------------------------------------------
+        
+        analytics = portfolio["analytics"]
+        
+        analytics_rows = [
+            ("Total Completed Trades", analytics["total_trades"]),
+            ("Winning Trades", analytics["winning_trades"]),
+            ("Losing Trades", analytics["losing_trades"]),
+            ("Breakeven Trades", analytics["breakeven_trades"]),
+            ("Win Rate", f'{analytics["win_rate"]:.2f}%'),
+            ("Average Win (%)", f'{analytics["average_win_pct"]:.2f}%'),
+            ("Average Loss (%)", f'{analytics["average_loss_pct"]:.2f}%'),
+            ("Average Win (R)", f'{analytics["average_win_r"]:.2f}R'),
+            ("Average Loss (R)", f'{analytics["average_loss_r"]:.2f}R')
+        ]
+        
+        self.analytics_table.setRowCount(len(analytics_rows))
+        
+        for row, (metric, value) in enumerate(analytics_rows):
+        
+            self.analytics_table.setItem(
+                row,
+                0,
+                QTableWidgetItem(str(metric))
+            )
+        
+            self.set_table_value(
+                self.analytics_table,
+                row,
+                1,
+                value,
+                negative_red=(
+                    metric in ["Average Loss (%)", "Average Loss (R)"]
+                )
+            )
+ 
     def on_capital_changed(self, value):
     
         self.initial_capital = float(value)
     
         self.refresh_portfolio()
         self.save_current_state()
-    
     
     def save_state_as(self):
     
@@ -1026,14 +1626,6 @@ class StockBacktestUI(QMainWindow):
             self.candidates.iloc[row_index]["Stock"]
         ).strip()
     
-        if stock in self.added_stocks:
-            QMessageBox.information(
-                self,
-                "Already Added",
-                f"{stock} has already been added."
-            )
-            return
-    
         candidate = self.candidates.iloc[row_index]
     
         entry_date = candidate["Entry date"].strftime("%Y-%m-%d")
@@ -1115,11 +1707,21 @@ class StockBacktestUI(QMainWindow):
             )
     
             # Preserve entry and position information.
+            position_id = str(uuid.uuid4())
+
+            result["position_id"] = position_id
+            result["ticker"] = stock
+            
             result["quantity"] = position["quantity"]
             result["roe"] = position["roe"]
             result["roe_source"] = position["roe_source"]
-            result["sizing_capital"] = sizing_capital
-    
+            
+            result["position_size_pct"] = (
+                position["position_size_pct"]
+            )
+            
+            result["sizing_capital"] = sizing_capital 
+
             result["csv_entry_price"] = csv_entry_price
             result["csv_initial_stop"] = csv_stop
             result["previous_close"] = adjusted["previous_close"]
@@ -1127,13 +1729,14 @@ class StockBacktestUI(QMainWindow):
             result["gap_up"] = adjusted["gap_up"]
             result["original_risk_pct"] = adjusted["original_risk_pct"]
     
-            self.added_stocks[stock] = result
+            self.added_stocks[position_id] = result
     
             # Add stock events.
             for event in result.get("events", []):
     
                 event_with_stock = event.copy()
                 event_with_stock["ticker"] = stock
+                event_with_stock["position_id"] = position_id
     
                 self.all_events.append(event_with_stock)
     
@@ -1156,17 +1759,16 @@ class StockBacktestUI(QMainWindow):
                 "Backtest Error",
                 f"Could not backtest {stock}:\n\n{e}"
             )
- 
-    
+
     def remove_selected_stock(self):
-    
+
         selected = self.added_table.selectionModel().selectedRows()
     
         if not selected:
             QMessageBox.warning(
                 self,
                 "No Selection",
-                "Please select a stock from Added Stocks."
+                "Please select a position from Added Stocks."
             )
             return
     
@@ -1174,12 +1776,19 @@ class StockBacktestUI(QMainWindow):
     
         stock_item = self.added_table.item(row_index, 0)
     
-        stock = stock_item.text()
+        position_id = stock_item.data(Qt.UserRole)
+    
+        result = self.added_stocks.get(position_id)
+    
+        if result is None:
+            return
+    
+        stock = result["ticker"]
     
         reply = QMessageBox.question(
             self,
-            "Remove Stock",
-            f"Remove {stock} and all its events?",
+            "Remove Position",
+            f"Remove position {stock} ({result['entry_date']}) and its events?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No
         )
@@ -1187,26 +1796,24 @@ class StockBacktestUI(QMainWindow):
         if reply != QMessageBox.Yes:
             return
     
-        # Remove stored backtest result
-        self.added_stocks.pop(stock, None)
+        self.added_stocks.pop(position_id, None)
     
-        # Remove all events belonging to this stock
         self.all_events = [
             event
             for event in self.all_events
-            if event["ticker"] != stock
+            if event.get("position_id") != position_id
         ]
     
         self.sort_events()
     
         self.refresh_added_stocks()
         self.refresh_events()
-   
         self.refresh_portfolio()
-        self.save_current_state() 
-
+    
+        self.save_current_state()
+    
         self.status_label.setText(
-            f"{len(self.added_stocks)} stocks added"
+            f"{len(self.added_stocks)} positions added"
         )
  
     # --------------------------------------------------
@@ -1225,7 +1832,7 @@ class StockBacktestUI(QMainWindow):
             key=lambda e: (
                 e["date"],
                 event_priority.get(e["type"], 99),
-                e["ticker"]
+                e.get("position_id", e["ticker"])
             )
         )
 
@@ -1238,16 +1845,16 @@ class StockBacktestUI(QMainWindow):
         self.added_table.setRowCount(
             len(self.added_stocks)
         )
-
-        for row_index, (stock, result) in enumerate(
+    
+        for row_index, (position_id, result) in enumerate(
             self.added_stocks.items()
         ):
-
+    
             values = [
-                stock,
+                result["ticker"],
                 result["entry_date"],
-                result["entry_price"],
-                f'{result["initial_stop_loss"]:.4f}',
+                f'{result["entry_price"]:,.2f}',
+                f'{result["initial_stop_loss"]:,.4f}',
                 result["exit_date"] or "-",
                 result["exit_price"] or "-",
                 (
@@ -1256,15 +1863,22 @@ class StockBacktestUI(QMainWindow):
                     else "-"
                 )
             ]
-
+    
             for col_index, value in enumerate(values):
-
+    
+                item = QTableWidgetItem(str(value))
+    
+                if col_index == 0:
+                    item.setData(
+                        Qt.UserRole,
+                        position_id
+                    )
+    
                 self.added_table.setItem(
                     row_index,
                     col_index,
-                    QTableWidgetItem(str(value))
+                    item
                 )
-
     # --------------------------------------------------
     # Refresh event timeline
     # --------------------------------------------------
