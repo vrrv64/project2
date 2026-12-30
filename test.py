@@ -1350,7 +1350,9 @@ class StockBacktestUI(QMainWindow):
                     value,
                     negative_red=(col in [7, 8, 12, 13])
                 )
-        
+       
+        self.tabs.setTabText(1, "Holdings ({})".format(len(holdings)))
+
         # ------------------------------------------
         # Trade History
         # ------------------------------------------
