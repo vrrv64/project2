@@ -584,6 +584,7 @@ class StockBacktestUI(QMainWindow):
         self.capital_input.blockSignals(False)
         
         self.refresh_candidates()
+        self.scroll_to_nearest_candidate()
         self.refresh_added_stocks()
         self.refresh_events()
         self.refresh_portfolio()
@@ -1133,7 +1134,7 @@ class StockBacktestUI(QMainWindow):
         trades_layout = QVBoxLayout(trades_widget)
     
         self.trade_table = QTableWidget()
-        self.trade_table.setColumnCount(11)
+        self.trade_table.setColumnCount(12)
     
         self.trade_table.setHorizontalHeaderLabels([
             "Date",
@@ -1145,6 +1146,7 @@ class StockBacktestUI(QMainWindow):
             "Position Size %",
             "Amount",
             "Realized P/L",
+            "Realized P/L %",
             "R",
             "Portfolio Heat"
         ])
@@ -1163,13 +1165,23 @@ class StockBacktestUI(QMainWindow):
         analytics_layout = QVBoxLayout(analytics_widget)
         
         self.analytics_table = QTableWidget()
-        self.analytics_table.setColumnCount(2)
+        self.analytics_table.setColumnCount(12)
         
         self.analytics_table.setHorizontalHeaderLabels([
-            "Metric",
-            "Value"
+            "Year",
+            "Completed Trades",
+            "Winning",
+            "Losing",
+            "Breakeven",
+            "Win Rate",
+            "Average Win (%)",
+            "Average Loss (%)",
+            "Average Win (R)",
+            "Average Loss (R)",
+            "P&L",
+            "P&L (%)"
         ])
-        
+
         self.configure_table(self.analytics_table)
         
         analytics_layout.addWidget(self.analytics_table)
@@ -1246,6 +1258,7 @@ class StockBacktestUI(QMainWindow):
     def set_table_value(self, table, row, col, value, negative_red=False):
     
         item = QTableWidgetItem(str(value))
+        item.setTextAlignment(Qt.AlignCenter) 
     
         if negative_red:
             try:
@@ -1258,7 +1271,9 @@ class StockBacktestUI(QMainWindow):
     
                 if numeric_value < 0:
                     item.setForeground(QColor("red"))
-    
+                else:
+                    item.setForeground(QColor("green"))
+   
             except (ValueError, TypeError):
                 pass
     
@@ -1365,6 +1380,7 @@ class StockBacktestUI(QMainWindow):
                 **trade,
                 "type": "BUY",
                 "realized_pnl": None,
+                "pnl_pct": None,
                 "r": None
             })
         
@@ -1408,6 +1424,10 @@ class StockBacktestUI(QMainWindow):
                     if trade["realized_pnl"] is not None else "-"
                 ),
                 (
+                    f'{trade["pnl_pct"]:,.2f}'
+                    if trade["pnl_pct"] is not None else "-"
+                ),
+                (
                     f'{trade["r"]:.2f}R'
                     if trade["r"] is not None else "-"
                 ),
@@ -1424,47 +1444,176 @@ class StockBacktestUI(QMainWindow):
                     row,
                     col,
                     value,
-                    negative_red=(col in [8, 10])
+                    negative_red=(col in [8, 9, 10])
                 )
         
         # ------------------------------------------
-        # Analytics
+        # Analytics - Yearly and Overall
         # ------------------------------------------
-        
-        analytics = portfolio["analytics"]
-        
-        analytics_rows = [
-            ("Total Completed Trades", analytics["total_trades"]),
-            ("Winning Trades", analytics["winning_trades"]),
-            ("Losing Trades", analytics["losing_trades"]),
-            ("Breakeven Trades", analytics["breakeven_trades"]),
-            ("Win Rate", f'{analytics["win_rate"]:.2f}%'),
-            ("Average Win (%)", f'{analytics["average_win_pct"]:.2f}%'),
-            ("Average Loss (%)", f'{analytics["average_loss_pct"]:.2f}%'),
-            ("Average Win (R)", f'{analytics["average_win_r"]:.2f}R'),
-            ("Average Loss (R)", f'{analytics["average_loss_r"]:.2f}R')
-        ]
-        
-        self.analytics_table.setRowCount(len(analytics_rows))
-        
-        for row, (metric, value) in enumerate(analytics_rows):
-        
-            self.analytics_table.setItem(
-                row,
-                0,
-                QTableWidgetItem(str(metric))
-            )
-        
-            self.set_table_value(
-                self.analytics_table,
-                row,
-                1,
-                value,
-                negative_red=(
-                    metric in ["Average Loss (%)", "Average Loss (R)"]
+
+        sell_trades = portfolio["sell_trades"]
+
+        # Group completed trades by exit year.
+        yearly_trades = {}
+
+        for trade in sell_trades:
+            year = pd.Timestamp(trade["date"]).year
+
+            yearly_trades.setdefault(
+                year, []
+            ).append(trade)
+
+        def calculate_metrics(trades, starting_capital):
+
+            winning = [
+                t for t in trades
+                if t["realized_pnl"] > 0
+            ]
+
+            losing = [
+                t for t in trades
+                if t["realized_pnl"] < 0
+            ]
+
+            breakeven = [
+                t for t in trades
+                if t["realized_pnl"] == 0
+            ]
+
+            def average(values):
+                return (
+                    sum(values) / len(values)
+                    if values else 0.0
                 )
+
+            pnl = sum(
+                t["realized_pnl"]
+                for t in trades
             )
- 
+
+            pnl_pct = (
+                pnl / starting_capital * 100.0
+                if starting_capital > 0 else 0.0
+            )
+
+            return {
+                "total_trades": len(trades),
+                "winning_trades": len(winning),
+                "losing_trades": len(losing),
+                "breakeven_trades": len(breakeven),
+
+                "win_rate": (
+                    len(winning) / len(trades) * 100.0
+                    if trades else 0.0
+                ),
+
+                "average_win_pct": average([
+                    t["pnl_pct"] for t in winning
+                ]),
+
+                "average_loss_pct": average([
+                    t["pnl_pct"] for t in losing
+                ]),
+
+                "average_win_r": average([
+                    t["r"] for t in winning
+                ]),
+
+                "average_loss_r": average([
+                    t["r"] for t in losing
+                ]),
+
+                "pnl": pnl,
+                "pnl_pct": pnl_pct
+            }
+
+        analytics_rows = []
+
+        # Calculate yearly metrics in chronological order.
+        # Annual starting capital includes prior realized P&L.
+
+        annual_starting_capital = self.initial_capital
+
+        for year in sorted(yearly_trades):
+
+            trades = yearly_trades[year]
+
+            metrics = calculate_metrics(
+                trades,
+                annual_starting_capital
+            )
+
+            analytics_rows.append((
+                str(year),
+                metrics
+            ))
+
+            annual_starting_capital += metrics["pnl"]
+
+        # Overall metrics use original initial capital.
+        overall_metrics = calculate_metrics(
+            sell_trades,
+            self.initial_capital
+        )
+
+        analytics_rows.append((
+            "OVERALL",
+            overall_metrics
+        ))
+
+        # Populate analytics table.
+        self.analytics_table.setRowCount(
+            len(analytics_rows)
+        )
+
+        for row, (year, metrics) in enumerate(
+            analytics_rows
+        ):
+
+            values = [
+                year,
+                metrics["total_trades"],
+                metrics["winning_trades"],
+                metrics["losing_trades"],
+                metrics["breakeven_trades"],
+                f'{metrics["win_rate"]:.2f}%',
+                f'{metrics["average_win_pct"]:.2f}%',
+                f'{metrics["average_loss_pct"]:.2f}%',
+                f'{metrics["average_win_r"]:.2f}R',
+                f'{metrics["average_loss_r"]:.2f}R',
+                f'{metrics["pnl"]:,.2f}',
+                f'{metrics["pnl_pct"]:.2f}%'
+            ]
+
+            for col, value in enumerate(values):
+
+                self.set_table_value(
+                    self.analytics_table,
+                    row,
+                    col,
+                    value,
+                    negative_red=(
+                        col in [7, 9, 10, 11]
+                    )
+                )
+
+        # Make the overall row visually distinct.
+        overall_row = len(analytics_rows) - 1
+
+        for col in range(
+            self.analytics_table.columnCount()
+        ):
+
+            item = self.analytics_table.item(
+                overall_row,
+                col
+            )
+
+            if item:
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
+
     def on_capital_changed(self, value):
     
         self.initial_capital = float(value)
@@ -1605,6 +1754,37 @@ class StockBacktestUI(QMainWindow):
                     col_index,
                     item
                 )
+
+    # --------------------------------------------------
+    # Scroll to candidate nearest to current date
+    # --------------------------------------------------
+
+    def scroll_to_nearest_candidate(self):
+
+        if self.candidates.empty:
+            return
+
+        # Find candidate with the smallest date difference.
+        date_differences = (
+            self.candidates["Entry date"] - self.current_date
+        ).abs()
+
+        nearest_row = date_differences.idxmin()
+
+        # Select the matching row.
+        self.candidate_table.selectRow(nearest_row)
+
+        # Scroll the matching Entry Date cell into view.
+        entry_date_item = self.candidate_table.item(
+            nearest_row,
+            2
+        )
+
+        if entry_date_item is not None:
+            self.candidate_table.scrollToItem(
+                entry_date_item,
+                QAbstractItemView.PositionAtCenter
+            )
 
     # --------------------------------------------------
     # Add selected stock
@@ -1958,6 +2138,8 @@ class StockBacktestUI(QMainWindow):
             qdate.toString("yyyy-MM-dd")
         )
 
+        self.scroll_to_nearest_candidate()
+
         self.refresh_events()
         self.refresh_portfolio()
         self.save_current_state()
@@ -1997,6 +2179,8 @@ class StockBacktestUI(QMainWindow):
         self.date_picker.setDate(qdate)
 
         self.date_picker.blockSignals(False)
+
+        self.scroll_to_nearest_candidate()
 
         self.refresh_events()
 
