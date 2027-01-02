@@ -13,7 +13,7 @@ import pandas as pd
 # Configuration
 # --------------------------------------------------
 
-DEFAULT_CAPITAL = 100000.0
+DEFAULT_CAPITAL = 10000.0
 STATE_FILE = "backtest_state.json"
 
 
@@ -177,6 +177,9 @@ def _normalise_positions(added_stocks):
         result.setdefault("roe", None)
         result.setdefault("roe_source", "calculated")
 
+        # Legacy positions default to one full position.
+        result.setdefault("position_units", 1.0)
+
         result.setdefault(
             "position_size_pct",
             None
@@ -286,6 +289,20 @@ def _heat_percentage(heat, trading_capital):
         * 100.0
     )
 
+def _exposure_percentage(invested_amount, cash_balance):
+
+    denominator = (
+        float(invested_amount) + float(cash_balance)
+    )
+
+    if denominator <= 0:
+        return 0.0
+
+    return (
+        float(invested_amount)
+        / denominator
+        * 100.0
+    )
 
 # --------------------------------------------------
 # Historical price data
@@ -394,8 +411,6 @@ def _get_last_price(
     return float(
         prices.iloc[-1]["close"]
     )
-
-
 
 # --------------------------------------------------
 # Portfolio reconstruction
@@ -516,13 +531,32 @@ def build_portfolio(
                         "roe_source",
                         "calculated"
                     ),
-                    "position_size_pct": position_size_pct
+                    "position_size_pct": position_size_pct,
+                    "position_units": float(
+                        result.get("position_units", 1.0)
+                    )
                 }
 
                 buy_amount = entry_price * quantity
 
                 total_buy_amount += buy_amount
 
+                # Exposure immediately after BUY.
+                invested_amount = sum(
+                    p["entry_price"] * p["quantity"]
+                    for p in opened.values()
+                )
+                
+                cash_balance = (
+                    initial_capital
+                    - total_buy_amount
+                    + total_sell_amount
+                )
+                
+                exposure_pct = _exposure_percentage(
+                    invested_amount,
+                    cash_balance
+                )
                 current_heat = _heat_from_open_positions(
                     opened
                 )
@@ -552,7 +586,8 @@ def build_portfolio(
                         current_heat,
                         current_capital
                     ),
-                    "execution_sequence": sequence
+                    "execution_sequence": sequence,
+                    "exposure_pct": exposure_pct
                 })
 
             # --------------------------------------
@@ -616,6 +651,23 @@ def build_portfolio(
 
                 del opened[position_id]
 
+                # Exposure immediately after SELL.
+                invested_amount = sum(
+                    p["entry_price"] * p["quantity"]
+                    for p in opened.values()
+                )
+                
+                cash_balance = (
+                    initial_capital
+                    - total_buy_amount
+                    + total_sell_amount
+                )
+                
+                exposure_pct = _exposure_percentage(
+                    invested_amount,
+                    cash_balance
+                )
+
                 current_heat = _heat_from_open_positions(
                     opened
                 )
@@ -645,6 +697,7 @@ def build_portfolio(
                         current_heat,
                         current_capital
                     ),
+                    "exposure_pct": exposure_pct,
                     "execution_sequence": sequence
                 })
 
@@ -657,6 +710,9 @@ def build_portfolio(
     unrealized_pnl = 0.0
 
     total_risk = 0.0
+
+    risky_positions = 0.0
+    total_position_units = 0.0
 
     for position_id, position in opened.items():
 
@@ -671,6 +727,15 @@ def build_portfolio(
         current_stop = position["current_stop"]
 
         quantity = position["quantity"]
+
+        position_units = float(
+            position.get("position_units", 1.0)
+        )
+        
+        total_position_units += position_units
+        
+        if current_stop < entry_price:
+            risky_positions += position_units
 
         last_price = _get_last_price(
             ticker,
@@ -739,7 +804,8 @@ def build_portfolio(
             "initial_stop": initial_stop,
             "current_stop": current_stop,
             "current_risk": current_risk,
-            "position_risk": position_risk
+            "position_risk": position_risk,
+            "position_units": position_units
         })
 
     # --------------------------------------------------
@@ -754,6 +820,17 @@ def build_portfolio(
         initial_capital
         - total_buy_amount
         + total_sell_amount
+    )
+
+    # Current invested amount (cost basis of open holdings).
+    total_invested_amount = sum(
+        p["entry_price"] * p["quantity"]
+        for p in opened.values()
+    )
+    
+    exposure_pct = _exposure_percentage(
+        total_invested_amount,
+        cash
     )
 
     portfolio_heat = min(
@@ -867,41 +944,36 @@ def build_portfolio(
 
         "historical_heat": historical_heat,
 
+        "risky_positions": risky_positions,
+
+        "total_position_units": total_position_units,
+        
+        "total_invested_amount": total_invested_amount,
+        
+        "exposure_pct": exposure_pct,
+
         "analytics": analytics
     }
-
 
 # --------------------------------------------------
 # Historical portfolio heat
 # --------------------------------------------------
 
-def calculate_historical_heat(
-    added_stocks,
-    initial_capital
-):
+def calculate_historical_heat(added_stocks, initial_capital):
     """
-    Calculate portfolio heat after processing all events
-    on each date.
+    Reconstruct historical portfolio heat from position events.
 
-    Entry, raised stop and exit events are processed
-    chronologically.
-
-    One snapshot is stored per date, after all events
-    for that date have been processed.
+    One snapshot per event date, after all events on that
+    date have been processed.
     """
 
-    positions = _normalise_positions(
-        added_stocks
-    )
+    positions = _normalise_positions(added_stocks)
+    events = _prepare_events(positions)
 
-    events = _prepare_events(
-        positions
-    )
-
+    # Normalize dates before sorting/grouping.
     grouped = defaultdict(list)
 
     for event in events:
-
         event_date = pd.Timestamp(
             event["date"]
         ).normalize()
@@ -909,22 +981,41 @@ def calculate_historical_heat(
         grouped[event_date].append(event)
 
     opened = {}
-
     realized_pnl = 0.0
-
     history = {}
 
     for event_date in sorted(grouped):
 
-        for event in grouped[event_date]:
+        daily_events = sorted(
+            grouped[event_date],
+            key=lambda e: (
+                {
+                    "ENTRY": 0,
+                    "STOP_RAISED": 1,
+                    "EXIT": 2
+                }.get(e["type"], 99),
+                e["position_id"]
+            )
+        )
+
+        for event in daily_events:
 
             position_id = event["position_id"]
-
             result = positions[position_id]
 
             event_type = event["type"]
 
             if event_type == "ENTRY":
+
+                if position_id in opened:
+                    continue
+
+                quantity = int(
+                    result.get("quantity", 0)
+                )
+
+                if quantity <= 0:
+                    continue
 
                 opened[position_id] = {
                     "entry_price": float(
@@ -933,9 +1024,7 @@ def calculate_historical_heat(
                     "current_stop": float(
                         result["initial_stop_loss"]
                     ),
-                    "quantity": int(
-                        result.get("quantity", 0)
-                    )
+                    "quantity": quantity
                 }
 
             elif event_type == "STOP_RAISED":
@@ -953,24 +1042,19 @@ def calculate_historical_heat(
 
                     position = opened[position_id]
 
-                    exit_price = float(
-                        event["price"]
-                    )
+                    exit_price = float(event["price"])
 
                     realized_pnl += (
-                        exit_price
-                        - position["entry_price"]
+                        exit_price - position["entry_price"]
                     ) * position["quantity"]
 
                     del opened[position_id]
 
-        heat = _heat_from_open_positions(
-            opened
-        )
+        # Calculate heat after processing the entire date.
+        heat = _heat_from_open_positions(opened)
 
-        trading_capital = (
-            float(initial_capital)
-            + realized_pnl
+        capital = (
+            float(initial_capital) + realized_pnl
         )
 
         history[
@@ -979,81 +1063,13 @@ def calculate_historical_heat(
             "heat": heat,
             "heat_pct": _heat_percentage(
                 heat,
-                trading_capital
+                capital
             ),
-            "trading_capital": trading_capital
+            "trading_capital": capital
         }
 
     return history
 
-def calculate_historical_heat(added_stocks, initial_capital):
-    """
-    Calculate daily heat snapshots across the entire event history.
-    All events on a date are processed before its snapshot is saved.
-    """
-
-    positions = _normalise_positions(added_stocks)
-    events = _prepare_events(positions)
-
-    grouped = defaultdict(list)
-
-    for event in events:
-        grouped[str(event["date"])].append(event)
-
-    opened = {}
-    realized_pnl = 0.0
-    history = {}
-
-    for date in sorted(grouped):
-
-        for event in grouped[date]:
-
-            position_id = event["position_id"]
-            result = positions[position_id]
-
-            if event["type"] == "ENTRY":
-
-                opened[position_id] = {
-                    "entry_price": float(result["entry_price"]),
-                    "current_stop": float(
-                        result["initial_stop_loss"]
-                    ),
-                    "quantity": int(result["quantity"])
-                }
-
-            elif event["type"] == "STOP_RAISED":
-
-                if position_id in opened:
-                    opened[position_id]["current_stop"] = max(
-                        opened[position_id]["current_stop"],
-                        float(event["stop"])
-                    )
-
-            elif event["type"] == "EXIT":
-
-                if position_id in opened:
-
-                    entry = opened[position_id]["entry_price"]
-                    quantity = opened[position_id]["quantity"]
-                    exit_price = float(event["price"])
-
-                    realized_pnl += (
-                        exit_price - entry
-                    ) * quantity
-
-                    del opened[position_id]
-
-        heat = _heat_from_open_positions(opened)
-
-        capital = float(initial_capital) + realized_pnl
-
-        history[date] = {
-            "heat": heat,
-            "heat_pct": _heat_percentage(heat, capital),
-            "trading_capital": capital
-        }
-
-    return history 
 
 # --------------------------------------------------
 # State persistence
